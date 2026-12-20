@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.14.1+cu126
+transformers==5.25.1
+PySide6==6.12.1
+pillow>=13.0.0
+numpy>=2.0
+scipy==1.18.1
+huggingface_hub>=0.30
+sentencepiece>=0.2.0
+protobuf>=5.0

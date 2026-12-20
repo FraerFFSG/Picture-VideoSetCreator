@@ -1,0 +1,12 @@
+/Runtime/
+Models/
+Config/
+temp/
+__pycache__/
+*.pyc
+Tools/sample_photos/
+*.exe
+*.dll
+*.pdb
+Tools/*_report.json
+Tools/*_results.json
