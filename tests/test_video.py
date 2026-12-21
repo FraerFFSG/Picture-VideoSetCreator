@@ -139,10 +139,10 @@ def test_unified_frame_cache() -> None:
     orig_extract = video._extract
     calls: list[int] = []
 
-    def fake_probe(path):
+    def fake_probe(path, should_cancel=None):
         return video.VideoInfo(duration=25.0)
 
-    def fake_extract(path, key, count, duration=None):
+    def fake_extract(path, key, count, duration=None, should_cancel=None):
         calls.append(int(count))
         return [Image.new("RGB", (32, 32), (count, count, count)) for _ in range(int(count))]
 

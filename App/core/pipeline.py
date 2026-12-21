@@ -31,6 +31,7 @@ from .name_groups import name_sets_for_photos
 from .naming import build_name, caption_keywords, slugify, unique_name
 from .style import STYLE_SUFFIX
 from .scan import scan_folder
+from .text_detect import current_text_signature, clear_text_flags
 from .quality import QualityThresholds, assess_photos
 from .templates import build_set_tokens, render_name_template, validate_name_template
 from .theme import (
@@ -546,6 +547,24 @@ class ModelHub:
             "Темы определены: %d фото",
             sum(1 for p in photos if p.theme != "unknown"),
         )
+
+    def refresh_text(self, photos, report: Reporter) -> None:
+        self._service.call(self._refresh_text_impl, photos, report)
+
+    def _refresh_text_impl(self, photos, report: Reporter) -> None:
+        report.check_cancel()
+        if not self.settings.split_by_text:
+            clear_text_flags(photos)
+            return
+        if self.theme_analyzer is None:
+            self.theme_analyzer = ThemeAnalyzer(self.embedder, self.detector, settings=self.settings)
+        self.theme_analyzer._ensure_text(photos, report.should_cancel)
+        for photo in photos:
+            entry = self.theme_analyzer.cache.get(photo) or {}
+            photo.has_text = bool(entry.get("has_text", False))
+            photo.text_score = float(entry.get("text_score", 0.))
+            photo.text_lines = int(entry.get("text_lines", 0))
+            photo.text_signature = str(entry.get("text_sig", ""))
 
     def refine_vlm(self, photos, settings: Settings, report: Reporter) -> bool:
         return self._service.call(self._refine_vlm_impl, photos, settings, report)
@@ -1087,6 +1106,19 @@ def _full_embeddings(
     return embeddings
 
 
+def _refresh_stale_text(photos, settings: Settings, hub: ModelHub, report: Reporter, base=0) -> bool:
+    if not settings.split_by_text:
+        clear_text_flags(photos)
+        return False
+    signature = current_text_signature()
+    if all(photo.text_signature == signature for photo in photos):
+        return False
+    report.begin("text", base, 0, "Обновление текста в средней части изображения…")
+    report.check_cancel()
+    hub.refresh_text(photos, report)
+    return True
+
+
 def analyze(
     folder: Path,
     settings: Settings,
@@ -1168,6 +1200,8 @@ def analyze(
             log.exception("Тематический анализ не удался")
         checkpoint.update("theme", len(active_photos), len(active_photos))
         report.progress(max(1, len(active_photos)), max(1, len(active_photos)))
+
+    _refresh_stale_text(active_photos, settings, hub, report, 75 if settings.use_themes else 55)
 
     report.begin(
         "cluster",
@@ -1311,6 +1345,7 @@ def recluster(
 
     cluster_base = 40 if theme_phase else 8
     cluster_weight = 20 if theme_phase else 22
+    _refresh_stale_text(active_photos, settings, hub, report, cluster_base)
     report.begin("cluster", cluster_base, cluster_weight, "Пересчёт сетов…")
     name_sets, _assigned, members, medoids, leftovers = _cluster_with_names(
         photos, embeddings, settings, subset=active_indices, should_cancel=report.should_cancel

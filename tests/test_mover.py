@@ -23,8 +23,10 @@ def _make_analysis(folder: Path, count: int) -> Analysis:
     for i in range(count):
         path = folder / f"img_{i}.jpg"
         path.write_bytes(b"fake")
+        stat = path.stat()
         photos.append(
-            Photo(path=path, rel=path.name, mtime=0.0, size=4)
+            Photo(path=path, rel=path.name, mtime=stat.st_mtime,
+                  mtime_ns=stat.st_mtime_ns, size=stat.st_size)
         )
     photo_set = PhotoSet(members=list(range(count)), name="park", medoid=0)
     return Analysis(folder=folder, photos=photos, sets=[photo_set])

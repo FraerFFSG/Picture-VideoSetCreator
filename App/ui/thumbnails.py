@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from collections import OrderedDict
 from io import BytesIO
@@ -20,9 +21,13 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPixmap, QPolygon
 from core import video as video_lib
 from core.file_identity import stat_key
 
-_cache: dict[tuple[str, int, bool], QPixmap] = {}
+_cache: "OrderedDict[tuple, QPixmap]" = OrderedDict()
+_CACHE_LIMIT = 256
 _async_cache: "OrderedDict[tuple, bytes]" = OrderedDict()
 _ASYNC_CACHE_LIMIT = 512
+_ASYNC_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_async_cache_bytes = 0
+log = logging.getLogger(__name__)
 
 
 def _pil_to_pixmap(image: Image.Image) -> QPixmap:
@@ -124,7 +129,7 @@ def render_thumbnail_png(
 
 
 class _ThumbSignals(QObject):
-    done = Signal(object, bytes)
+    done = Signal(int, object, bytes)
 
 
 class _ThumbTask(QRunnable):
@@ -137,6 +142,8 @@ class _ThumbTask(QRunnable):
         duration: float,
         cache_key: str,
         signals: _ThumbSignals,
+        generation: int,
+        cancelled: threading.Event,
     ):
         super().__init__()
         self.key = key
@@ -146,17 +153,26 @@ class _ThumbTask(QRunnable):
         self.duration = float(duration or 0.0)
         self.cache_key = str(cache_key or "")
         self.signals = signals
+        self.generation = generation
+        self.cancelled = cancelled
 
     def run(self) -> None:
-        data = render_thumbnail_png(
-            self.path,
-            self.size,
-            is_video=self.is_video,
-            duration=self.duration,
-            cache_key=self.cache_key,
-        )
+        if self.cancelled.is_set():
+            return
         try:
-            self.signals.done.emit(self.key, data)
+            data = render_thumbnail_png(
+                self.path,
+                self.size,
+                is_video=self.is_video,
+                duration=self.duration,
+                cache_key=self.cache_key,
+            )
+        except Exception:
+            log.exception("Не удалось загрузить миниатюру %s", self.path)
+            data = b""
+        try:
+            if not self.cancelled.is_set():
+                self.signals.done.emit(self.generation, self.key, data)
         except RuntimeError:
             pass
 
@@ -174,6 +190,9 @@ class AsyncThumbnailLoader(QObject):
         self._signals.done.connect(self._on_done)
         self._lock = threading.Lock()
         self._pending: set[tuple] = set()
+        self._failed: "OrderedDict[tuple, None]" = OrderedDict()
+        self._generation = 0
+        self._cancelled = threading.Event()
 
     @staticmethod
     def key(
@@ -202,6 +221,10 @@ class AsyncThumbnailLoader(QObject):
                 return data
             return b""
 
+    def failed(self, key: tuple) -> bool:
+        with self._lock:
+            return key in self._failed
+
     def request(
         self,
         key: tuple,
@@ -216,7 +239,7 @@ class AsyncThumbnailLoader(QObject):
         if data:
             return data
         with self._lock:
-            if key in self._pending:
+            if key in self._pending or key in self._failed:
                 return b""
             self._pending.add(key)
         self._pool.start(
@@ -228,23 +251,48 @@ class AsyncThumbnailLoader(QObject):
                 duration,
                 cache_key,
                 self._signals,
+                self._generation,
+                self._cancelled,
             )
         )
         return b""
 
-    def _on_done(self, key: tuple, data: bytes) -> None:
+    def _on_done(self, generation: int, key: tuple, data: bytes) -> None:
+        global _async_cache_bytes
+        if generation != self._generation:
+            return
         with self._lock:
             self._pending.discard(key)
             if data:
+                _async_cache_bytes -= len(_async_cache.pop(key, b""))
                 _async_cache[key] = bytes(data)
+                _async_cache_bytes += len(data)
                 _async_cache.move_to_end(key)
-                while len(_async_cache) > _ASYNC_CACHE_LIMIT:
-                    _async_cache.popitem(last=False)
+                while (len(_async_cache) > _ASYNC_CACHE_LIMIT
+                       or _async_cache_bytes > _ASYNC_CACHE_MAX_BYTES):
+                    _, evicted = _async_cache.popitem(last=False)
+                    _async_cache_bytes -= len(evicted)
+            else:
+                self._failed[key] = None
+                while len(self._failed) > _ASYNC_CACHE_LIMIT:
+                    self._failed.popitem(last=False)
         self.ready.emit(key, bytes(data or b""))
 
+    def clear_pending(self) -> None:
+        """Drop obsolete queued work; running requests cannot update a new view."""
+        self._cancelled.set()
+        self._generation += 1
+        self._cancelled = threading.Event()
+        self._pool.clear()
+        with self._lock:
+            self._pending.clear()
+
     def clear_cache(self) -> None:
+        global _async_cache_bytes
         with self._lock:
             _async_cache.clear()
+            _async_cache_bytes = 0
+            self._failed.clear()
 
 
 def thumbnail(
@@ -256,6 +304,7 @@ def thumbnail(
 ) -> QPixmap:
     key = AsyncThumbnailLoader.key(path, size, is_video, duration)
     if key in _cache:
+        _cache.move_to_end(key)
         return _cache[key]
     try:
         if is_video:
@@ -277,6 +326,8 @@ def thumbnail(
     except (OSError, ValueError):
         pixmap = QPixmap()
     _cache[key] = pixmap
+    while len(_cache) > _CACHE_LIMIT:
+        _cache.popitem(last=False)
     return pixmap
 
 

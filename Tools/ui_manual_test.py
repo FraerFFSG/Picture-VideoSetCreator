@@ -51,7 +51,7 @@ def main() -> int:
           "left", len(analysis.leftovers))
 
     if analysis.leftovers and analysis.sets:
-        window.set_combo.setCurrentIndex(0)
+        window.table.selectRow(0)
         item = window.leftovers_list.item(0)
         item.setSelected(True)
         window._assign_leftovers()

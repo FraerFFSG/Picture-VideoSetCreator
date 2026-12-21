@@ -103,6 +103,7 @@ class FlowLayout(QLayout):
 
     def addItem(self, item) -> None:  # noqa: N802 - Qt API
         self._items.append(item)
+        self.invalidate()
 
     def count(self) -> int:
         return len(self._items)
@@ -114,7 +115,9 @@ class FlowLayout(QLayout):
 
     def takeAt(self, index: int):  # noqa: N802 - Qt API
         if 0 <= index < len(self._items):
-            return self._items.pop(index)
+            item = self._items.pop(index)
+            self.invalidate()
+            return item
         return None
 
     def expandingDirections(self):  # noqa: N802 - Qt API
@@ -175,7 +178,7 @@ class FlowLayout(QLayout):
                 item.setGeometry(QRect(QPoint(x, y), hint))
             x = next_x
             line_height = max(line_height, hint.height())
-        return y + line_height - effective.y()
+        return y + line_height - rect.y() + margins.bottom()
 
 
 class SetTableWidget(QTableWidget):

@@ -10,7 +10,7 @@ import time
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QMimeData, Qt, QTimer, QSize
+from PySide6.QtCore import QByteArray, QMimeData, QSignalBlocker, Qt, QTimer, QSize
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -43,8 +43,8 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -126,6 +126,8 @@ THRESHOLD_MAX = 0.40
 VIDEO_THRESHOLD_MAX = 0.45
 THRESHOLD_STEP = 0.01
 HOVER_PREVIEW_MS = 2000
+PREVIEW_PAGE_SIZE = 64
+MEDIA_KEYS_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 
 def _threshold_to_slider(value: float, minimum: float = THRESHOLD_MIN) -> int:
@@ -216,8 +218,10 @@ class MainWindow(QMainWindow):
         self._manual_undo = []
         self._manual_redo = []
         self._search_text_cache = {}
+        self._uncertain_cache = {}
+        self._unchecked_media: set[str] = set()
+        self._selection_folder = ""
         self._updating = False
-        self._syncing_set_selection = False
         self._preview_pixmaps: list[QPixmap] = []
         self._started_at = 0.0
         self._pending_recluster = False
@@ -246,6 +250,9 @@ class MainWindow(QMainWindow):
         self._table_icon = 32
         self._preview_tiles: list[PhotoTile] = []
         self._preview_keys: list[tuple] = []
+        self._preview_page = 0
+        self._preview_total = 0
+        self._preview_context = None
         self._leftover_keys: dict[int, tuple] = {}
         self._leftover_items = {}
         self._leftover_by_key = {}
@@ -260,6 +267,10 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(920, 640)
 
         self._build_ui()
+        self._panel_save_timer = QTimer(self)
+        self._panel_save_timer.setSingleShot(True)
+        self._panel_save_timer.setInterval(400)
+        self._panel_save_timer.timeout.connect(self._save_panel_layout)
         geometry_b64 = str(
             getattr(self.settings, "window_geometry", "") or ""
         ).strip()
@@ -287,6 +298,7 @@ class MainWindow(QMainWindow):
         self._update_preview()
         self._refresh_leftovers()
         self._fit_panels()
+        self._restore_panel_layout()
 
         if self.settings.last_folder:
             candidate = Path(self.settings.last_folder)
@@ -314,6 +326,12 @@ class MainWindow(QMainWindow):
         space_shortcut.activated.connect(self._open_lightbox)
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(
             self._focus_filter_edit
+        )
+        QShortcut(QKeySequence("Alt+Left"), self).activated.connect(
+            lambda: self._change_preview_page(-1)
+        )
+        QShortcut(QKeySequence("Alt+Right"), self).activated.connect(
+            lambda: self._change_preview_page(1)
         )
 
     # ---------- построение окна ----------
@@ -383,7 +401,11 @@ class MainWindow(QMainWindow):
         )
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.setMinimumHeight(26)
-        self.filter_edit.textChanged.connect(self._apply_table_filters)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(120)
+        self._filter_timer.timeout.connect(self._apply_table_filters)
+        self.filter_edit.textChanged.connect(self._schedule_table_filters)
         filter_row.addWidget(self.filter_edit, 1)
         self.filter_nsfw_check = QCheckBox("NSFW")
         self.filter_nsfw_check.setToolTip("Показывать только NSFW-сеты")
@@ -393,7 +415,7 @@ class MainWindow(QMainWindow):
         self.filter_video_check.toggled.connect(self._apply_table_filters)
         self.filter_text_check = QCheckBox("С текстом")
         self.filter_text_check.setToolTip(
-            "Показывать только сеты, где на фото/кадрах есть текст"
+            "Текст в средней части фото/кадра, включая облачки. Верхние и нижние подписи не учитываются."
         )
         self.filter_text_check.toggled.connect(self._apply_table_filters)
         self.filter_uncertain_check = QCheckBox("Неуверенные")
@@ -419,7 +441,7 @@ class MainWindow(QMainWindow):
         self.table = SetTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
             [
-                "",
+                "✓",
                 "Имя папки",
                 "Тема",
                 "Действие",
@@ -427,6 +449,10 @@ class MainWindow(QMainWindow):
             ]
         )
         header = self.table.horizontalHeader()
+        header.sectionClicked.connect(self._on_table_header_clicked)
+        self.table.horizontalHeaderItem(0).setToolTip(
+            "Нажмите, чтобы отметить или снять галочки со всех видимых строк"
+        )
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(0, 40)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -455,7 +481,7 @@ class MainWindow(QMainWindow):
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemSelectionChanged.connect(self._update_preview)
         self.table.itemSelectionChanged.connect(self._update_merge_button)
-        self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
+        self.table.itemSelectionChanged.connect(self._update_leftover_actions)
         self.table.photos_dropped.connect(self._on_photos_dropped)
         self.table.zoom_requested.connect(self._zoom_table)
         self.table.setContextMenuPolicy(
@@ -491,6 +517,19 @@ class MainWindow(QMainWindow):
         preview_controls = QHBoxLayout()
         preview_controls.setContentsMargins(0, 0, 0, 0)
         preview_controls.setSpacing(4)
+        self.preview_page_label = QLabel("")
+        self.preview_page_label.setObjectName("hint")
+        preview_controls.addWidget(self.preview_page_label)
+        self.btn_preview_prev = QPushButton("‹")
+        self.btn_preview_prev.setFixedSize(28, 24)
+        self.btn_preview_prev.setToolTip("Предыдущие 64 файла (Alt+←)")
+        self.btn_preview_prev.clicked.connect(lambda: self._change_preview_page(-1))
+        self.btn_preview_next = QPushButton("›")
+        self.btn_preview_next.setFixedSize(28, 24)
+        self.btn_preview_next.setToolTip("Следующие 64 файла (Alt+→)")
+        self.btn_preview_next.clicked.connect(lambda: self._change_preview_page(1))
+        preview_controls.addWidget(self.btn_preview_prev)
+        preview_controls.addWidget(self.btn_preview_next)
         preview_controls.addStretch(1)
         self.preview_size_label = QLabel(f"{self._preview_tile} px")
         self.preview_size_label.setObjectName("hint")
@@ -518,7 +557,8 @@ class MainWindow(QMainWindow):
 
         self.leftovers_group = QGroupBox("Вне сетов")
         left_layout = QVBoxLayout(self.leftovers_group)
-        left_layout.setContentsMargins(8, 8, 8, 8)
+        left_layout.setContentsMargins(6, 4, 6, 6)
+        left_layout.setSpacing(4)
         self.leftovers_list = ZoomListWidget()
         self.leftovers_list.setViewMode(QListView.ViewMode.IconMode)
         self.leftovers_list.setResizeMode(QListView.ResizeMode.Adjust)
@@ -530,7 +570,7 @@ class MainWindow(QMainWindow):
         self.leftovers_list.setLayoutMode(QListView.LayoutMode.Batched)
         self.leftovers_list.setBatchSize(256)
         self.leftovers_list.setIconSize(QSize(72, 72))
-        self.leftovers_list.setGridSize(QSize(84, 96))
+        self.leftovers_list.setGridSize(QSize(84, 84))
         self.leftovers_list.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
         )
@@ -556,11 +596,9 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.leftovers_list)
 
         left_controls = QHBoxLayout()
-        left_controls.addWidget(QLabel("Сет:"))
-        self.set_combo = QComboBox()
-        self.set_combo.setMinimumWidth(200)
-        self.set_combo.currentIndexChanged.connect(self._on_set_combo_changed)
+        left_controls.setSpacing(4)
         self.btn_add_to_set = QPushButton("В выбранный сет")
+        self.btn_add_to_set.setToolTip("Добавить выбранные файлы в сет, выделенный в таблице сверху")
         self.btn_add_to_set.clicked.connect(self._assign_leftovers)
         self.btn_new_set = QPushButton("Новый сет")
         self.btn_new_set.clicked.connect(self._create_set_from_leftovers)
@@ -571,11 +609,10 @@ class MainWindow(QMainWindow):
         self.leftovers_list.itemSelectionChanged.connect(
             self._update_leftover_actions
         )
-        left_controls.addWidget(self.set_combo, 1)
         left_controls.addWidget(self.btn_add_to_set)
         left_controls.addWidget(self.btn_new_set)
         left_controls.addWidget(self.btn_open_leftover)
-        left_controls.addSpacing(8)
+        left_controls.addStretch(1)
         self.leftover_size_label = QLabel(f"{self._leftover_tile} px")
         self.leftover_size_label.setObjectName("hint")
         self.btn_leftover_minus = QPushButton("−")
@@ -597,6 +634,9 @@ class MainWindow(QMainWindow):
         left_controls.addWidget(self.leftover_size_label)
         left_controls.addWidget(self.btn_leftover_minus)
         left_controls.addWidget(self.btn_leftover_plus)
+        for button in (self.btn_add_to_set, self.btn_new_set, self.btn_open_leftover):
+            button.setObjectName("toolbar")
+            button.setFixedHeight(24)
         left_layout.addLayout(left_controls)
 
         self.top_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -606,6 +646,7 @@ class MainWindow(QMainWindow):
         self.top_splitter.setStretchFactor(1, 0)
         self.top_splitter.setChildrenCollapsible(False)
         self.top_splitter.setSizes([720, 360])
+        self.top_splitter.splitterMoved.connect(lambda *_: self._panel_save_timer.start())
 
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.addWidget(self.top_splitter)
@@ -618,8 +659,23 @@ class MainWindow(QMainWindow):
         main.addWidget(self.splitter, 1)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(4)
         self.summary_label = QLabel("Выберите папку и запустите сканирование")
         self.summary_label.setObjectName("summary")
+        self.status_label = QLabel("Готово")
+        self.status_label.setObjectName("status")
+        self.footer_info = QStackedWidget()
+        self.footer_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.footer_info.setFixedHeight(28)
+        for label in (self.summary_label, self.status_label):
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.footer_info.addWidget(label)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.setInterval(5000)
+        self._status_timer.timeout.connect(
+            lambda: self.footer_info.setCurrentWidget(self.summary_label)
+        )
         self.btn_merge = QPushButton("Слить")
         self.btn_merge.setToolTip(
             "Объединить выделенные сеты (Ctrl/Shift) в первый из списка"
@@ -636,7 +692,16 @@ class MainWindow(QMainWindow):
         self.btn_move = QPushButton("Разложить")
         self.btn_move.setObjectName("primary")
         self.btn_move.clicked.connect(self._move_selected)
-        bottom.addWidget(self.summary_label, 1)
+        bottom.addWidget(self.footer_info, 1)
+        self.cancel_btn = QPushButton("Отмена")
+        self.cancel_btn.clicked.connect(self._cancel_worker)
+        self.cancel_btn.hide()
+        bottom.addWidget(self.cancel_btn)
+        self.refine_cancel = QPushButton("Пропустить уточнение")
+        self.refine_cancel.setToolTip("Фоновое уточнение VLM")
+        self.refine_cancel.clicked.connect(self._stop_refinement)
+        self.refine_cancel.hide()
+        bottom.addWidget(self.refine_cancel)
         bottom.addWidget(self.btn_merge)
         bottom.addWidget(self.btn_logs)
         bottom.addWidget(self.btn_open)
@@ -645,7 +710,11 @@ class MainWindow(QMainWindow):
         self.btn_undo_move.setToolTip("Вернуть файлы последнего перемещения в этой папке")
         self.btn_undo_move.clicked.connect(self._undo_move)
         bottom.addWidget(self.btn_undo_move)
-        main.addLayout(bottom)
+        for button in (self.cancel_btn, self.refine_cancel, self.btn_merge,
+                       self.btn_logs, self.btn_open, self.btn_move, self.btn_undo_move):
+            button.setFixedHeight(28)
+            if button is not self.btn_move:
+                button.setObjectName("toolbar")
 
         self.settings_page = QWidget()
         settings_page_layout = QVBoxLayout(self.settings_page)
@@ -675,6 +744,8 @@ class MainWindow(QMainWindow):
                 self.filter_reset_btn,
                 self.btn_preview_minus,
                 self.btn_preview_plus,
+                self.btn_preview_prev,
+                self.btn_preview_next,
                 self.btn_leftover_minus,
                 self.btn_leftover_plus,
             ]
@@ -712,7 +783,7 @@ class MainWindow(QMainWindow):
         settings_hint = QLabel(
             "Изменения применяются сразу: сеты пересчитываются в фоне. "
             "Длительность и число кадров видео применяются при следующем "
-            "сканировании. Ручные правки при пересчёте сбрасываются."
+            "сканировании. Ручные правки сохраняются."
         )
         settings_hint.setObjectName("hint")
         settings_hint.setWordWrap(True)
@@ -728,6 +799,10 @@ class MainWindow(QMainWindow):
         analysis_layout.addWidget(
             settings_hint, 0, Qt.AlignmentFlag.AlignLeft
         )
+        reset_layout_btn = QPushButton("Сбросить расположение панелей")
+        reset_layout_btn.setObjectName("toolbar")
+        reset_layout_btn.clicked.connect(self._reset_panel_layout)
+        analysis_layout.addWidget(reset_layout_btn, 0, Qt.AlignmentFlag.AlignLeft)
         analysis_layout.addStretch(1)
 
         self.actions_tab = self._build_actions_tab()
@@ -769,31 +844,8 @@ class MainWindow(QMainWindow):
         )
         self.pages.addWidget(self.training_page)
         root.addWidget(self.pages, 1)
-
-        status_row = QHBoxLayout()
-        self.status_label = QLabel("Готово")
-        self.status_label.setObjectName("status")
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(6)
-        self.cancel_btn = QPushButton("Отмена")
-        self.cancel_btn.setObjectName("toolbar")
-        self.cancel_btn.clicked.connect(self._cancel_worker)
-        status_row.addWidget(self.status_label, 1)
-        status_row.addWidget(self.cancel_btn)
-        root.addLayout(status_row)
-        root.addWidget(self.progress)
-        refinement_row = QHBoxLayout()
-        self.refine_status = QLabel("")
-        self.refine_status.setObjectName("hint")
-        self.refine_cancel = QPushButton("Пропустить уточнение")
-        self.refine_cancel.clicked.connect(self._stop_refinement)
-        self.refine_cancel.hide()
-        refinement_row.addWidget(self.refine_status, 1)
-        refinement_row.addWidget(self.refine_cancel)
-        root.addLayout(refinement_row)
+        root.addLayout(bottom)
+        self.pages.currentChanged.connect(self._sync_footer_actions)
 
         self.setCentralWidget(central)
         self.btn_open.setEnabled(False)
@@ -839,11 +891,12 @@ class MainWindow(QMainWindow):
             "бежевый комплекты. Небольшие цветовые группы уходят в «Вне "
             "сетов»; цвет также добавляется в имя сета."
         )
-        self.text_split_check = QCheckBox("Фото с текстом — в отдельный сет")
+        self.text_split_check = QCheckBox("Распознавать текст в центре фото")
         self.text_split_check.setToolTip(
-            "Находить надписи/подписи/мемы на фото и видео и выделять файлы "
-            "с текстом в отдельные сеты (в имя добавляется _text); не "
-            "смешивать их с обычными кадрами без текста."
+            "Находить текст между 20% и 65% высоты фото и видео, включая облачки любого цвета. "
+            "Нижние 35%, плашки с подписью под фото, верхние даты и время не учитываются. "
+            "Файлы с таким текстом выделяются в отдельные сеты _text. "
+            "Выключено: детектор не запускается, метки текста скрываются."
         )
         self.dup_first_check = QCheckBox("Искать до раскладки по сетам")
         self.dup_first_check.setToolTip(
@@ -2009,11 +2062,11 @@ class MainWindow(QMainWindow):
             len(catalog.views),
         )
         if self.analysis is not None:
-            self.status_label.setText(
+            self._set_status(
                 "Уточнения и виды сохранены — подписи обновлены"
             )
         else:
-            self.status_label.setText("Уточнения и виды сохранены")
+            self._set_status("Уточнения и виды сохранены")
 
     def _refresh_photo_facets_in_analysis(self) -> None:
         if self.analysis is None:
@@ -2116,11 +2169,11 @@ class MainWindow(QMainWindow):
                 self._pending_recluster = True
             else:
                 self._recluster_timer.start()
-            self.status_label.setText(
+            self._set_status(
                 "Шаблоны сохранены — пересчитываю имена сетов…"
             )
         else:
-            self.status_label.setText("Шаблоны сохранены")
+            self._set_status("Шаблоны сохранены")
 
     # ---------- проверка качества и дубликаты ----------
 
@@ -2151,7 +2204,7 @@ class MainWindow(QMainWindow):
         if self._is_busy():
             return
         if self.folder is None or not self.folder.is_dir():
-            self.status_label.setText("Сначала выберите папку")
+            self._set_status("Сначала выберите папку")
             QMessageBox.information(
                 self,
                 "Поиск дубликатов",
@@ -2198,7 +2251,7 @@ class MainWindow(QMainWindow):
             f"Перемещено файлов: {moved}. Нажмите «Сканировать», чтобы "
             "обработать оставшиеся."
         )
-        self.status_label.setText("Файлы перемещены")
+        self._set_status("Файлы перемещены")
 
     def _update_duplicate_button(self) -> None:
         if not hasattr(self, "btn_duplicates"):
@@ -2386,11 +2439,11 @@ class MainWindow(QMainWindow):
             else:
                 self._force_themes_next = True
                 self._recluster_timer.start()
-            self.status_label.setText(
+            self._set_status(
                 "Действия сохранены — пересчёт сетов…"
             )
         else:
-            self.status_label.setText(
+            self._set_status(
                 "Действия сохранены — применятся при сканировании"
             )
 
@@ -2635,11 +2688,11 @@ class MainWindow(QMainWindow):
                 self._pending_recluster = True
             else:
                 self._recluster_timer.start()
-            self.status_label.setText(
+            self._set_status(
                 "Список слов сохранён — пересчёт сетов…"
             )
         else:
-            self.status_label.setText(
+            self._set_status(
                 "Список слов сохранён — применится при сканировании"
             )
 
@@ -2688,20 +2741,16 @@ class MainWindow(QMainWindow):
         if item is None:
             self.profile_status_label.setText("Выберите профиль из списка")
             return
-        for key, value in (item.get("values") or {}).items():
-            if hasattr(self.settings, key):
-                try:
-                    setattr(self.settings, key, value)
-                except Exception:
-                    continue
-        self.settings.clamp()
+        validated = Settings.from_dict({**self.settings.to_dict(), **(item.get("values") or {})})
+        for key, value in validated.to_dict().items():
+            setattr(self.settings, key, value)
         save_settings(self.settings)
         self._load_settings_to_ui()
         self._refresh_profiles_combo(profile_id)
         self.profile_status_label.setText(
             f"Применён профиль «{item.get('name', '')}»"
         )
-        self.status_label.setText(
+        self._set_status(
             f"Профиль «{item.get('name', '')}» применён"
         )
         if self.analysis is not None:
@@ -2722,6 +2771,8 @@ class MainWindow(QMainWindow):
             for key in (
                 "last_folder",
                 "window_geometry",
+                "sets_splitter_state",
+                "leftovers_splitter_state",
                 "preview_tile_size",
                 "leftover_tile_size",
             ):
@@ -2825,11 +2876,11 @@ class MainWindow(QMainWindow):
             else:
                 self._force_themes_next = True
                 self._recluster_timer.start()
-            self.status_label.setText(
+            self._set_status(
                 "Обучение сохранено — обновляю распознавание и сеты…"
             )
         else:
-            self.status_label.setText("Готово")
+            self._set_status("Готово")
 
     def _load_settings_to_ui(self) -> None:
         self._updating = True
@@ -3010,7 +3061,7 @@ class MainWindow(QMainWindow):
             else:
                 self._recluster_timer.start()
         else:
-            self.status_label.setText("Настройки сохранены")
+            self._set_status("Настройки сохранены")
 
     def _device_changed(self, *_args) -> None:
         if self._updating:
@@ -3018,7 +3069,7 @@ class MainWindow(QMainWindow):
         self._stop_refinement()
         self._collect_settings()
         save_settings(self.settings)
-        self.status_label.setText(
+        self._set_status(
             "Устройство изменится при следующем сканировании"
         )
 
@@ -3059,6 +3110,25 @@ class MainWindow(QMainWindow):
 
     # ---------- работа ----------
 
+    def _sync_footer_actions(self) -> None:
+        show = self.pages.currentWidget() is self.main_page
+        for button in (self.btn_merge, self.btn_logs, self.btn_open,
+                       self.btn_move, self.btn_undo_move):
+            button.setVisible(show)
+
+    def _set_status(self, text: str) -> None:
+        self.status_label.setText(" ".join(str(text).splitlines()))
+        self.status_label.setToolTip(text)
+        self.btn_scan.setToolTip(text)
+        self.footer_info.setCurrentWidget(self.status_label)
+        if self._is_busy():
+            self._status_timer.stop()
+        else:
+            self._status_timer.start()
+
+    def _on_progress(self, value: int) -> None:
+        self.btn_scan.setText(f"Обработка {max(0, min(100, int(value)))}%")
+
     def _is_busy(self) -> bool:
         return self.worker is not None and self.worker.isRunning()
 
@@ -3070,7 +3140,6 @@ class MainWindow(QMainWindow):
             *self._inputs,
             self.table,
             self.leftovers_list,
-            self.set_combo,
             self.btn_add_to_set,
             self.btn_new_set,
             self.btn_open_leftover,
@@ -3080,14 +3149,25 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not busy)
         self.btn_training.setEnabled((not busy) and self.analysis is not None)
         self.cancel_btn.setVisible(busy)
-        self.progress.setVisible(busy or self.progress.value() > 0)
+        self.btn_scan.setText("Обработка…" if busy else "Сканировать")
+        if busy:
+            self._status_timer.stop()
+            self.footer_info.setCurrentWidget(self.status_label)
+        else:
+            self.footer_info.setCurrentWidget(self.summary_label)
+            self.btn_scan.setToolTip("Сканировать выбранную папку (F5)")
         if not busy:
+            self.filter_text_check.setEnabled(self.settings.split_by_text)
+            if not self.settings.split_by_text:
+                self.filter_text_check.setChecked(False)
             self._sync_exif_weight()
             self._sync_video_controls()
             self._update_leftover_actions()
             self._update_move_button()
             self._update_merge_button()
             self._update_duplicate_button()
+            self.btn_preview_prev.setEnabled(self._preview_page > 0)
+            self.btn_preview_next.setEnabled((self._preview_page + 1) * PREVIEW_PAGE_SIZE < self._preview_total)
 
     def _pick_folder(self) -> None:
         if self._is_busy():
@@ -3163,21 +3243,19 @@ class MainWindow(QMainWindow):
         self._stop_refinement()
         self._started_at = time.monotonic()
         self.worker = worker
-        worker.status.connect(self.status_label.setText)
-        worker.progress.connect(self.progress.setValue)
+        worker.status.connect(self._set_status)
+        worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_done)
         worker.failed.connect(self._on_failed)
         worker.cancelled.connect(self._on_cancelled)
         worker.finished.connect(self._on_worker_finished)
-        self.progress.setValue(0)
-        self.progress.setVisible(True)
-        self.status_label.setText(status)
+        self._set_status(status)
         self._set_busy(True)
         worker.start()
 
     def _cancel_worker(self) -> None:
         if self.worker is not None and self.worker.isRunning():
-            self.status_label.setText("Останавливаю…")
+            self._set_status("Останавливаю…")
             self.worker.cancel()
 
     def _on_cancelled(self) -> None:
@@ -3190,13 +3268,13 @@ class MainWindow(QMainWindow):
                 and entry.get("stage") not in ("", "done")
                 and int(entry.get("done", 0)) > 0
             ):
-                self.status_label.setText(
+                self._set_status(
                     "Остановлено: "
                     + describe_checkpoint(entry)
                     + " — прогресс сохранён, можно продолжить"
                 )
             else:
-                self.status_label.setText(
+                self._set_status(
                     "Остановлено — прогресс сохранён, можно продолжить"
                 )
             self._update_summary()
@@ -3204,10 +3282,10 @@ class MainWindow(QMainWindow):
             self._update_move_button()
             self._update_merge_button()
             return
-        self.status_label.setText("Отменено")
+        self._set_status("Отменено")
 
     def _on_failed(self, message: str) -> None:
-        self.status_label.setText("Ошибка")
+        self._set_status("Ошибка")
         if self.analysis is None:
             self._update_summary()
         log.error("Операция не выполнена: %s", message)
@@ -3218,7 +3296,11 @@ class MainWindow(QMainWindow):
         self.worker = None
         if worker is not None:
             worker.deleteLater()
+        if self._closing:
+            return
         self._set_busy(False)
+        if not self.status_label.text().startswith("Готово"):
+            self._set_status(self.status_label.text())
         self.cancel_btn.setVisible(False)
         if (
             self._pending_recluster
@@ -3235,6 +3317,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._start_refinement)
 
     def _on_done(self, result) -> None:
+        if self._closing:
+            return
         if isinstance(result, Analysis):
             if self._manual_edits is None or self._manual_edits.folder != normalized_path(result.folder):
                 self._manual_edits = ManualEdits(result.folder)
@@ -3247,12 +3331,11 @@ class MainWindow(QMainWindow):
             self._manual_redo.clear()
             self._refine_requested = True
             self._fill_table()
-            self.progress.setValue(100)
             self._update_summary()
             note = ""
             if self.hub.captioner.error:
                 note = " · именование через BLIP"
-            self.status_label.setText(f"Готово{note}")
+            self._set_status(f"Готово{note}")
             elapsed = (
                 time.monotonic() - self._started_at if self._started_at else 0.0
             )
@@ -3272,7 +3355,7 @@ class MainWindow(QMainWindow):
                 self._refresh_leftovers()
                 self._update_preview()
                 self._update_summary()
-                self.status_label.setText(f"Возвращено файлов: {result['restored']}")
+                self._set_status(f"Возвращено файлов: {result['restored']}")
                 if result.get("errors"):
                     self._error("Часть файлов не возвращена", "\n".join(result["errors"][:8]))
             else:
@@ -3297,7 +3380,7 @@ class MainWindow(QMainWindow):
             self._manual_baseline = manual_layout(self.analysis)
         except OSError:
             log.exception("Не удалось сохранить ручные правки")
-            self.status_label.setText("Не удалось сохранить ручные правки на диск")
+            self._set_status("Не удалось сохранить ручные правки на диск")
 
     def _restore_manual_history(self, entry, redo: bool) -> None:
         self._stop_refinement()
@@ -3344,7 +3427,7 @@ class MainWindow(QMainWindow):
             return
         journal = latest_move(self.folder)
         if journal is None:
-            self.status_label.setText("В этой папке нет перемещений для отмены")
+            self._set_status("В этой папке нет перемещений для отмены")
             return
         self._start_worker(UndoMoveWorker(journal), "Возвращаю файлы…")
 
@@ -3354,7 +3437,7 @@ class MainWindow(QMainWindow):
         if self._refine_worker is not None:
             self._refine_worker.cancel()
         self.refine_cancel.hide()
-        self.refine_status.clear()
+        self.refine_cancel.setToolTip("Фоновое уточнение VLM")
 
     def _start_refinement(self) -> None:
         if self._closing or self._is_busy() or self._refine_worker is not None:
@@ -3371,12 +3454,12 @@ class MainWindow(QMainWindow):
         generation = self._refine_generation
         worker = RefineWorker(self.analysis, self.settings, self.hub)
         self._refine_worker = worker
-        self.refine_status.setText("Фоновое уточнение VLM…")
+        self.refine_cancel.setToolTip("Фоновое уточнение VLM…")
         self.refine_cancel.show()
-        worker.status.connect(lambda text: self.refine_status.setText(text)
+        worker.status.connect(lambda text: self.refine_cancel.setToolTip(text)
                               if generation == self._refine_generation else None)
         worker.done.connect(lambda result: self._on_refinement_done(result, generation))
-        worker.failed.connect(lambda message: self.refine_status.setText("Уточнение недоступно: " + message)
+        worker.failed.connect(lambda message: self._set_status("Уточнение недоступно: " + message)
                               if generation == self._refine_generation else None)
         worker.finished.connect(self._on_refinement_finished)
         worker.start()
@@ -3421,7 +3504,7 @@ class MainWindow(QMainWindow):
         self._updating = False
         self._update_move_button()
         self._update_summary()
-        self.refine_status.setText("Уточнение VLM завершено")
+        self._set_status("Уточнение VLM завершено")
 
     def _on_refinement_finished(self) -> None:
         worker = self._refine_worker
@@ -3429,8 +3512,6 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self.refine_cancel.hide()
-        if self.refine_status.text().startswith(("Фоновое уточнение", "Уточнение VLM:")):
-            self.refine_status.setText("Уточнение VLM завершено")
         if self._refine_requested and not self._closing:
             QTimer.singleShot(0, self._start_refinement)
 
@@ -3443,18 +3524,52 @@ class MainWindow(QMainWindow):
             cache_key=photo.cache_key,
         )
 
-    def _fill_table(self, select_row: int | None = 0) -> None:
+    def _remember_check_item(self, item: QTableWidgetItem) -> None:
+        keys = item.data(MEDIA_KEYS_ROLE) or []
+        if item.checkState() == Qt.CheckState.Checked:
+            self._unchecked_media.difference_update(keys)
+        else:
+            self._unchecked_media.update(keys)
+
+    def _fill_table(self, select_row: int | None = None) -> None:
         self._search_text_cache.clear()
+        self._uncertain_cache.clear()
+        self._filter_timer.stop()
+        folder = normalized_path(self.analysis.folder) if self.analysis is not None else ""
+        same_folder = bool(folder and folder == self._selection_folder)
+        old_row = self.table.currentRow()
+        old_item = self.table.item(old_row, 0)
+        focus_keys = set(old_item.data(MEDIA_KEYS_ROLE) or []) if old_item is not None else set()
+        scroll = self.table.verticalScrollBar().value()
+        if same_folder:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                if item is not None:
+                    self._remember_check_item(item)
+        elif folder:
+            self._unchecked_media.clear()
+            self._selection_folder = folder
+        if self.analysis is not None and not self.settings.split_by_text:
+            from core.text_detect import clear_text_flags
+            clear_text_flags(self.analysis.photos)
+            for group in self.analysis.sets:
+                group.has_text = False
         self._updating = True
+        blocker = QSignalBlocker(self.table)
         self.table.setRowCount(0)
         if self.analysis is None:
             self._updating = False
             self.filter_info_label.setText("")
             self._refresh_leftovers()
+            blocker.unblock()
+            self._update_preview()
+            self._update_move_button()
+            self._update_merge_button()
             return
 
         sets = self.analysis.sets
         photos = self.analysis.photos
+        photo_keys = [photo.cache_key for photo in photos]
         row_height = max(24, min(64, int(self._table_icon)))
         self.table.verticalHeader().setDefaultSectionSize(row_height)
         self.table.setColumnWidth(0, 40)
@@ -3469,7 +3584,10 @@ class MainWindow(QMainWindow):
                 | Qt.ItemFlag.ItemIsSelectable
                 | Qt.ItemFlag.ItemIsUserCheckable
             )
-            check_item.setCheckState(Qt.CheckState.Checked)
+            keys = [photo_keys[index] for index in photo_set.members]
+            check_item.setData(MEDIA_KEYS_ROLE, keys)
+            check_item.setCheckState(Qt.CheckState.Unchecked if self._unchecked_media.intersection(keys)
+                                     else Qt.CheckState.Checked)
             check_item.setData(Qt.ItemDataRole.UserRole, row)
             medoid = photos[photo_set.medoid]
             check_item.setToolTip(_media_title(medoid))
@@ -3578,7 +3696,10 @@ class MainWindow(QMainWindow):
                 | Qt.ItemFlag.ItemIsSelectable
                 | Qt.ItemFlag.ItemIsUserCheckable
             )
-            check_item.setCheckState(Qt.CheckState.Checked)
+            keys = [photo_keys[index] for index in duplicates]
+            check_item.setData(MEDIA_KEYS_ROLE, keys)
+            check_item.setCheckState(Qt.CheckState.Unchecked if self._unchecked_media.intersection(keys)
+                                     else Qt.CheckState.Checked)
             check_item.setData(Qt.ItemDataRole.UserRole, -1)
             check_item.setToolTip(
                 "Дубликаты скрыты из сетов и «Вне сетов».\n"
@@ -3601,7 +3722,7 @@ class MainWindow(QMainWindow):
             groups = list(
                 getattr(self.analysis, "duplicate_groups", []) or []
             )
-            kinds = {str(getattr(g, "kind", "")) for g in groups if g.kind == "exact"}
+            kinds = {str(getattr(g, "kind", "")) for g in groups}
             if kinds == {"exact"}:
                 kind_text = "точные копии"
             elif "similar" in kinds and "exact" not in kinds:
@@ -3639,19 +3760,24 @@ class MainWindow(QMainWindow):
         total_rows = len(sets) + (1 if duplicates else 0)
         if total_rows:
             row = 0 if select_row is None else int(select_row)
+            if select_row is None and same_folder:
+                row = max(0, old_row)
+                for candidate in range(total_rows):
+                    keys = self.table.item(candidate, 0).data(MEDIA_KEYS_ROLE) or []
+                    if focus_keys.intersection(keys):
+                        row = candidate
+                        break
             row = max(0, min(total_rows - 1, row))
             if row == dup_row and not duplicates:
                 row = max(0, len(sets) - 1)
             self.table.selectRow(row)
+        blocker.unblock()
         self._apply_table_filters()
         self._update_preview()
         self._refresh_leftovers()
-        current_row = self.table.currentRow()
-        if (
-            self.analysis is not None
-            and 0 <= current_row < len(self.analysis.sets)
-        ):
-            self._sync_set_combo(current_row)
+        self._update_merge_button()
+        if select_row is None and same_folder:
+            self.table.verticalScrollBar().setValue(scroll)
         self._fit_panels()
 
     @staticmethod
@@ -3692,11 +3818,16 @@ class MainWindow(QMainWindow):
     def _set_is_uncertain(self, photo_set) -> bool:
         if self.analysis is None:
             return False
+        key = id(photo_set)
+        if key in self._uncertain_cache:
+            return self._uncertain_cache[key]
         photos = self.analysis.photos
-        return any(
+        result = any(
             self._photo_is_uncertain(photos[index])
             for index in photo_set.members
         )
+        self._uncertain_cache[key] = result
+        return result
 
     def _set_search_text(self, photo_set) -> str:
         key = id(photo_set)
@@ -3735,7 +3866,11 @@ class MainWindow(QMainWindow):
         self._search_text_cache[key] = result
         return result
 
+    def _schedule_table_filters(self, *_args) -> None:
+        self._filter_timer.start()
+
     def _apply_table_filters(self, *_args) -> None:
+        self._filter_timer.stop()
         if not hasattr(self, "filter_edit") or not hasattr(self, "table"):
             return
         if self.analysis is None:
@@ -3845,6 +3980,7 @@ class MainWindow(QMainWindow):
         if self._updating or self.analysis is None:
             return
         if item.column() == 0:
+            self._remember_check_item(item)
             self._update_move_button()
             return
         if item.column() != 1:
@@ -3890,6 +4026,20 @@ class MainWindow(QMainWindow):
                 if photo_set is not None:
                     result.append(photo_set)
         return result
+
+    def _on_table_header_clicked(self, column: int) -> None:
+        if column != 0 or self._is_busy() or self.analysis is None:
+            return
+        items = [self.table.item(row, 0) for row in range(self.table.rowCount())
+                 if not self.table.isRowHidden(row)]
+        items = [item for item in items if item is not None]
+        state = (Qt.CheckState.Checked if any(item.checkState() != Qt.CheckState.Checked for item in items)
+                 else Qt.CheckState.Unchecked)
+        with QSignalBlocker(self.table):
+            for item in items:
+                item.setCheckState(state)
+                self._remember_check_item(item)
+        self._update_move_button()
 
     def _checked_duplicates(self) -> list[int]:
         if self.analysis is None:
@@ -3940,6 +4090,7 @@ class MainWindow(QMainWindow):
         if a.errors:
             parts.append(f"ошибок чтения: {len(a.errors)}")
         self.summary_label.setText("  ·  ".join(parts))
+        self.summary_label.setToolTip("  ·  ".join(parts))
 
     def _focus_filter_edit(self) -> None:
         if self.pages.currentWidget() is self.main_page:
@@ -4040,7 +4191,7 @@ class MainWindow(QMainWindow):
         return placeholder_pixmap(size), key
 
     def _on_async_thumb_ready(self, key: tuple, data: bytes) -> None:
-        if not data:
+        if self._closing or not data:
             return
         pixmap = self._pixmap_from_data(key, data)
         if pixmap.isNull():
@@ -4055,6 +4206,9 @@ class MainWindow(QMainWindow):
 
     def _clear_preview(self) -> None:
         self._cancel_hover_preview()
+        self._thumb_loader.clear_pending()
+        if hasattr(self, "_leftover_timer"):
+            self._leftover_timer.start()
         while self.preview_layout.count():
             item = self.preview_layout.takeAt(0)
             widget = item.widget()
@@ -4067,7 +4221,15 @@ class MainWindow(QMainWindow):
         self._preview_keys = []
         self._last_tile = None
 
-    def _update_preview(self) -> None:
+    def _change_preview_page(self, delta: int) -> None:
+        if self._is_busy() or self.pages.currentWidget() is not self.main_page:
+            return
+        self._preview_page = max(0, self._preview_page + int(delta))
+        self._update_preview(reset_page=False)
+
+    def _update_preview(self, reset_page: bool = True) -> None:
+        if self._updating:
+            return
         self._clear_preview()
         row = self.table.currentRow()
         if self.analysis is None:
@@ -4078,6 +4240,13 @@ class MainWindow(QMainWindow):
             duplicates_row = self._is_duplicates_row(row)
         if (photo_set is None and not duplicates_row) or self.analysis is None:
             self.preview_group.setTitle("Предпросмотр сета")
+            self.preview_group.setToolTip("")
+            self.preview_page_label.clear()
+            self.btn_preview_prev.hide()
+            self.btn_preview_next.hide()
+            self._preview_page = 0
+            self._preview_total = 0
+            self._preview_context = None
             placeholder = QLabel("Выберите сет в таблице")
             placeholder.setObjectName("hint")
             placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -4086,19 +4255,32 @@ class MainWindow(QMainWindow):
             return
         if duplicates_row:
             indices = list(getattr(self.analysis, "duplicates", []) or [])
-            self.preview_group.setTitle(
-                f"Дубликаты: {len(indices)} · скрыты из сетов и «Вне сетов»"
-            )
+            self.preview_group.setTitle("Дубликаты")
+            self.preview_group.setToolTip("Скрыты из сетов и «Вне сетов»")
             set_index = -1
         else:
-            indices = list(photo_set.sample_indices(64))
-            total = int(getattr(photo_set, "size", len(photo_set.members)))
-            title = f"Предпросмотр сета: {photo_set.name}"
-            if total > len(indices):
-                title += f" · {len(indices)} из {total}"
-            self.preview_group.setTitle(title)
+            indices = photo_set.sample_indices(photo_set.size)
+            self.preview_group.setTitle("Предпросмотр сета")
+            self.preview_group.setToolTip(photo_set.name)
             set_index = row
-        for index in indices[:64]:
+        context = (id(self.analysis), id(photo_set) if photo_set else "duplicates")
+        if reset_page or context != self._preview_context:
+            self._preview_page = 0
+        self._preview_context = context
+        total = len(indices)
+        self._preview_total = total
+        last_page = max(0, (total - 1) // PREVIEW_PAGE_SIZE)
+        self._preview_page = min(self._preview_page, last_page)
+        start = self._preview_page * PREVIEW_PAGE_SIZE
+        end = min(total, start + PREVIEW_PAGE_SIZE)
+        self.preview_page_label.setText(
+            f"{start + 1}–{end} из {total}" if total else "Нет файлов"
+        )
+        self.btn_preview_prev.setVisible(last_page > 0)
+        self.btn_preview_next.setVisible(last_page > 0)
+        self.btn_preview_prev.setEnabled(self._preview_page > 0)
+        self.btn_preview_next.setEnabled(self._preview_page < last_page)
+        for index in indices[start:end]:
             photo = self.analysis.photos[index]
             pixmap, key = self._thumb_for(photo, self._preview_tile)
             tile_size = self._preview_tile + 8
@@ -4155,14 +4337,13 @@ class MainWindow(QMainWindow):
             QSize(self._leftover_tile, self._leftover_tile)
         )
         self.leftovers_list.setGridSize(
-            QSize(self._leftover_tile + 12, self._leftover_tile + 24)
+            QSize(self._leftover_tile + 12, self._leftover_tile + 12)
         )
         if hasattr(self, "leftover_size_label"):
             self.leftover_size_label.setText(f"{self._leftover_tile} px")
 
     def _refresh_leftovers(self) -> None:
         self._cancel_hover_preview()
-        previous_set = self.set_combo.currentData()
         folder = self.analysis.folder if self.analysis is not None else None
         if folder != self._leftover_folder:
             self.leftovers_list.clear()
@@ -4170,12 +4351,9 @@ class MainWindow(QMainWindow):
             self._leftover_folder = folder
         self._leftover_keys = {}
         self._leftover_by_key = {}
-        self.set_combo.blockSignals(True)
-        self.set_combo.clear()
         self._apply_leftover_sizes()
         self.leftovers_group.show()
         if self.analysis is None:
-            self.set_combo.blockSignals(False)
             self.leftovers_group.setTitle("Вне сетов")
             self.btn_add_to_set.setEnabled(False)
             self.btn_new_set.setEnabled(False)
@@ -4185,10 +4363,6 @@ class MainWindow(QMainWindow):
         if not count:
             title += " · перетащите сюда фото из предпросмотра сета"
         self.leftovers_group.setTitle(title)
-        for index, group in enumerate(self.analysis.sets):
-            self.set_combo.addItem(group.name, index)
-        self.set_combo.blockSignals(False)
-        self._sync_set_combo(previous_set)
         wanted = set(self.analysis.leftovers)
         for index in list(self._leftover_items):
             if index not in wanted:
@@ -4205,14 +4379,14 @@ class MainWindow(QMainWindow):
             elif self.leftovers_list.row(item) != row:
                 self.leftovers_list.takeItem(self.leftovers_list.row(item))
                 self.leftovers_list.insertItem(row, item)
-            item.setSizeHint(QSize(self._leftover_tile + 12, self._leftover_tile + 24))
+            item.setSizeHint(QSize(self._leftover_tile + 12, self._leftover_tile + 12))
         self.btn_add_to_set.setEnabled(bool(self.analysis.sets))
         self.btn_new_set.setEnabled(count > 0)
         self._update_leftover_actions()
         self._leftover_timer.start()
 
     def _load_visible_leftovers(self) -> None:
-        if self.analysis is None or not self._leftover_items:
+        if self._closing or self.analysis is None or not self._leftover_items:
             return
         grid = self.leftovers_list.gridSize()
         columns = max(1, self.leftovers_list.viewport().width() // max(1, grid.width()))
@@ -4233,70 +4407,22 @@ class MainWindow(QMainWindow):
             self._leftover_keys[row] = key
             self._leftover_by_key.setdefault(key, set()).add(index)
 
-    def _sync_set_combo(self, preferred_index=None) -> None:
-        if not hasattr(self, "set_combo"):
-            return
-        if self.set_combo.count() == 0:
-            return
-        index = -1
-        if preferred_index is not None:
-            try:
-                index = self.set_combo.findData(int(preferred_index))
-            except (TypeError, ValueError):
-                index = -1
-        if index < 0:
-            index = self.set_combo.currentIndex()
-        if index < 0:
-            index = 0
-        self.set_combo.blockSignals(True)
-        self.set_combo.setCurrentIndex(index)
-        self.set_combo.blockSignals(False)
-
-    def _on_table_selection_changed(self) -> None:
-        if self._syncing_set_selection or self._updating:
-            return
-        if self.analysis is None:
-            return
-        row = self.table.currentRow()
-        if 0 <= row < len(self.analysis.sets):
-            self._sync_set_combo(row)
-
-    def _on_set_combo_changed(self, *_args) -> None:
-        if self._syncing_set_selection or self._updating:
-            return
-        if self.analysis is None or self._is_busy():
-            return
-        try:
-            row = int(self.set_combo.currentData())
-        except (TypeError, ValueError):
-            return
-        if not (0 <= row < len(self.analysis.sets)):
-            return
-        if self.table.currentRow() == row:
-            return
-        self._syncing_set_selection = True
-        try:
-            self.table.selectRow(row)
-        finally:
-            self._syncing_set_selection = False
-
     def _selected_set_index(self) -> int | None:
         if self.analysis is None:
             return None
         row = self.table.currentRow()
-        if 0 <= row < len(self.analysis.sets):
+        item = self.table.item(row, 1)
+        if (0 <= row < len(self.analysis.sets) and not self.table.isRowHidden(row)
+                and item is not None and item.isSelected()):
             return row
-        try:
-            index = int(self.set_combo.currentData())
-        except (TypeError, ValueError):
-            return None
-        if 0 <= index < len(self.analysis.sets):
-            return index
         return None
 
     def _update_leftover_actions(self) -> None:
+        selected = bool(self.leftovers_list.selectedItems()) and not self._is_busy()
+        self.btn_add_to_set.setEnabled(selected and self._selected_set_index() is not None)
+        self.btn_new_set.setEnabled(selected)
         self.btn_open_leftover.setEnabled(
-            bool(self.leftovers_list.selectedItems()) and not self._is_busy()
+            selected
         )
 
     def _open_selected_leftover(self) -> None:
@@ -4398,7 +4524,7 @@ class MainWindow(QMainWindow):
         if not inside:
             return
         self._open_media(index)
-        self.status_label.setText(f"Просмотр видео: {photo.path.name}")
+        self._set_status(f"Просмотр видео: {photo.path.name}")
 
     def _tile_clicked(self, tile: PhotoTile, modifiers) -> None:
         ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
@@ -4507,7 +4633,7 @@ class MainWindow(QMainWindow):
                 self._open_lightbox(int(duplicates[0]))
             elif chosen is copy_action:
                 QApplication.clipboard().setText("_Дубликаты")
-                self.status_label.setText("Имя папки скопировано")
+                self._set_status("Имя папки скопировано")
             return
         photo_set = self._row_set(row)
         if photo_set is None:
@@ -4531,7 +4657,7 @@ class MainWindow(QMainWindow):
             self._show_recognition_details([int(photo_set.medoid)])
         elif chosen is copy_action:
             QApplication.clipboard().setText(photo_set.name)
-            self.status_label.setText("Имя папки скопировано")
+            self._set_status("Имя папки скопировано")
 
     def _photo_context_menu(
         self,
@@ -4600,7 +4726,7 @@ class MainWindow(QMainWindow):
                 self._on_photos_dropped(int(source_row), target_idx, valid)
             elif 0 <= target_idx < len(sets):
                 self._assign_to_set(valid, sets[target_idx])
-                self.status_label.setText(
+                self._set_status(
                     f"Перемещено в «{sets[target_idx].name}»: {len(valid)} фото"
                 )
         elif chosen is remove_action and source_row is not None:
@@ -4616,7 +4742,7 @@ class MainWindow(QMainWindow):
             QApplication.clipboard().setText(
                 "\n".join(str(photos[index].path) for index in valid)
             )
-            self.status_label.setText("Путь скопирован")
+            self._set_status("Путь скопирован")
         elif chosen is explain_action:
             self._show_recognition_details(valid)
         elif chosen is delete_action:
@@ -4807,7 +4933,7 @@ class MainWindow(QMainWindow):
             paths.append(path)
             by_path[str(path).lower()] = index
         if not paths:
-            self.status_label.setText("Выбранные файлы не найдены на диске")
+            self._set_status("Выбранные файлы не найдены на диске")
             return
         answer = QMessageBox.question(
             self,
@@ -4841,7 +4967,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "Корзина", "Не удалось переместить файлы в корзину."
             )
-        self.status_label.setText(text)
+        self._set_status(text)
 
     def _remove_deleted_from_analysis(self, removed: set[int]) -> None:
         if self.analysis is None or not removed:
@@ -4934,7 +5060,7 @@ class MainWindow(QMainWindow):
         self._save_manual_edits()
         self._fill_table(select_row=select_row)
         self._update_summary()
-        self.status_label.setText(
+        self._set_status(
             f"Перемещено в «Вне сетов»: {len(moved)} фото"
         )
         log.info(
@@ -4977,7 +5103,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             pass
         self._update_summary()
-        self.status_label.setText(
+        self._set_status(
             f"Перенесено в «{target.name}»: {len(moved)} фото"
         )
         log.info(
@@ -5005,7 +5131,7 @@ class MainWindow(QMainWindow):
             return
         rows = self._selected_rows()
         if len(rows) < 2:
-            self.status_label.setText(
+            self._set_status(
                 "Выделите два и более сета (Ctrl/Shift)"
             )
             return
@@ -5031,7 +5157,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             pass
         self._update_summary()
-        self.status_label.setText(
+        self._set_status(
             f"Объединено в «{target.name}»: {target.size} фото"
         )
         log.info(
@@ -5045,7 +5171,7 @@ class MainWindow(QMainWindow):
         step = 4 if delta > 0 else -4
         self._table_icon = max(24, min(64, self._table_icon + step))
         self.table.verticalHeader().setDefaultSectionSize(self._table_icon)
-        self.status_label.setText(
+        self._set_status(
             f"Высота строк таблицы: {self._table_icon} px"
         )
 
@@ -5055,8 +5181,8 @@ class MainWindow(QMainWindow):
         self.settings.preview_tile_size = int(self._preview_tile)
         if hasattr(self, "preview_size_label"):
             self.preview_size_label.setText(f"{self._preview_tile} px")
-        self._update_preview()
-        self.status_label.setText(
+        self._update_preview(reset_page=False)
+        self._set_status(
             f"Предпросмотр сета: {self._preview_tile} px"
         )
 
@@ -5066,7 +5192,7 @@ class MainWindow(QMainWindow):
         self.settings.leftover_tile_size = int(self._leftover_tile)
         self._refresh_leftovers()
         self._fit_panels(force=True)
-        self.status_label.setText(
+        self._set_status(
             f"Предпросмотр вне сета: {self._leftover_tile} px"
         )
 
@@ -5080,7 +5206,7 @@ class MainWindow(QMainWindow):
             return
         total = max(sum(sizes), 1)
         leftover_height = (
-            self._leftover_tile + 86
+            self._leftover_tile + 70
             if not self.leftovers_group.isHidden()
             else 0
         )
@@ -5090,6 +5216,39 @@ class MainWindow(QMainWindow):
 
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
         self._user_split = True
+        self._panel_save_timer.start()
+
+    def _restore_panel_layout(self) -> None:
+        for field, splitter in (("sets_splitter_state", self.top_splitter),
+                                ("leftovers_splitter_state", self.splitter)):
+            encoded = getattr(self.settings, field, "")
+            if not encoded:
+                continue
+            try:
+                restored = splitter.restoreState(QByteArray.fromBase64(encoded.encode("ascii")))
+                if restored and splitter is self.splitter:
+                    self._user_split = True
+            except (ValueError, UnicodeError):
+                log.warning("Не удалось восстановить расположение панели %s", field)
+
+    def _collect_panel_layout(self) -> None:
+        self.settings.sets_splitter_state = bytes(self.top_splitter.saveState().toBase64()).decode("ascii")
+        self.settings.leftovers_splitter_state = bytes(self.splitter.saveState().toBase64()).decode("ascii")
+
+    def _save_panel_layout(self) -> None:
+        self._collect_panel_layout()
+        try:
+            save_settings(self.settings)
+        except OSError:
+            log.exception("Не удалось сохранить расположение панелей")
+            self._set_status("Не удалось сохранить настройки окна")
+
+    def _reset_panel_layout(self) -> None:
+        self._user_split = False
+        self.top_splitter.setSizes([720, 360])
+        self._fit_panels(force=True)
+        self._save_panel_layout()
+        self._set_status("Расположение панелей сброшено")
 
     def _refresh_set_theme(self, photo_set: PhotoSet) -> None:
         if self.analysis is None:
@@ -5205,7 +5364,6 @@ class MainWindow(QMainWindow):
             row = 0
         self._save_manual_edits()
         self._fill_table(select_row=row)
-        self._sync_set_combo(row)
         if preferred_leftover_row is not None:
             count = self.leftovers_list.count()
             if count > 0:
@@ -5237,15 +5395,15 @@ class MainWindow(QMainWindow):
     def _assign_leftovers(self) -> None:
         indices = self._selected_leftover_indices()
         if not indices:
-            self.status_label.setText("Выберите фото вне сета")
+            self._set_status("Выберите фото вне сета")
             return
         target_row = self._selected_set_index()
         if target_row is None or self.analysis is None:
-            self.status_label.setText("Выберите сет для добавления")
+            self._set_status("Выберите сет для добавления")
             return
         photo_set = self.analysis.sets[target_row]
         self._assign_to_set(indices, photo_set)
-        self.status_label.setText(
+        self._set_status(
             f"Добавлено в «{photo_set.name}»: {len(indices)} фото"
         )
 
@@ -5254,7 +5412,7 @@ class MainWindow(QMainWindow):
             return
         target_row = self._selected_set_index()
         if target_row is None:
-            self.status_label.setText("Выберите сет для добавления")
+            self._set_status("Выберите сет для добавления")
             return
         photo_index = int(item.data(Qt.ItemDataRole.UserRole))
         row = self.leftovers_list.row(item)
@@ -5265,14 +5423,14 @@ class MainWindow(QMainWindow):
             photo_set,
             preferred_leftover_row=chosen_row,
         )
-        self.status_label.setText(
+        self._set_status(
             f"Фото добавлено в «{photo_set.name}»"
         )
 
     def _create_set_from_leftovers(self) -> None:
         indices = self._selected_leftover_indices()
         if not indices or self.analysis is None:
-            self.status_label.setText("Выберите фото вне сета")
+            self._set_status("Выберите фото вне сета")
             return
         first = self.analysis.photos[indices[0]]
         defaults = {
@@ -5359,7 +5517,7 @@ class MainWindow(QMainWindow):
         log.info(
             "Создан сет «%s» вручную: %d фото", name, len(indices)
         )
-        self.status_label.setText(f"Создан сет «{name}»")
+        self._set_status(f"Создан сет «{name}»")
 
     def _open_folder(self) -> None:
         if self.folder and self.folder.is_dir():
@@ -5375,7 +5533,7 @@ class MainWindow(QMainWindow):
         chosen = self._checked_sets()
         duplicates = self._checked_duplicates()
         if not chosen and not duplicates:
-            self.status_label.setText("Нет выбранных сетов")
+            self._set_status("Нет выбранных сетов")
             return
         total = sum(s.size for s in chosen) + len(duplicates)
         template = self.settings.path_template or "{name}"
@@ -5452,7 +5610,6 @@ class MainWindow(QMainWindow):
                 f"Перемещено {moved} фото. "
                 "Нажмите «Сканировать», чтобы обработать оставшиеся."
             )
-        self.progress.setValue(100)
         errors = report.get("errors", [])
         text = f"Перемещено: {moved}"
         if report.get("duplicates_moved"):
@@ -5470,7 +5627,7 @@ class MainWindow(QMainWindow):
             len(report.get("folders", [])),
             len(errors),
         )
-        self.status_label.setText("Перемещение завершено")
+        self._set_status("Перемещение завершено")
 
     def _error(self, title: str, message: str) -> None:
         box = QMessageBox(self)
@@ -5483,6 +5640,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._closing = True
+        self._filter_timer.stop()
+        self._panel_save_timer.stop()
+        self._leftover_timer.stop()
+        self._hover_timer.stop()
+        self._recluster_timer.stop()
+        self._thumb_loader.clear_pending()
         self._stop_refinement()
         self._save_manual_edits()
         if self._refine_worker is not None:
@@ -5502,6 +5665,7 @@ class MainWindow(QMainWindow):
             worker.blockSignals(True)
         self.settings.preview_tile_size = int(self._preview_tile)
         self.settings.leftover_tile_size = int(self._leftover_tile)
+        self._collect_panel_layout()
         try:
             self.settings.window_geometry = bytes(
                 self.saveGeometry().toBase64()

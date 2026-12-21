@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QStackedWidget,
@@ -44,6 +45,7 @@ from core.training import (
     rank_active_learning,
 )
 from core.video import format_duration
+from ui.thumbnails import AsyncThumbnailLoader
 
 log = logging.getLogger(__name__)
 
@@ -542,11 +544,11 @@ class ImagePreview(QLabel):
         )
         self.setText("Выберите файл")
 
-    def set_image(self, path: Path) -> None:
-        self._source = QPixmap(str(path))
+    def set_image(self, pixmap: QPixmap) -> None:
+        self._source = pixmap
         if self._source.isNull():
             self._source = QPixmap()
-            self.setText(f"Не удалось показать изображение\n{path.name}")
+            self.setText("Не удалось показать изображение")
             return
         self._rescale()
 
@@ -590,6 +592,10 @@ class TrainingPage(QWidget):
         self.player = None
         self.audio = None
         self.video_widget = None
+        self._player_checked = False
+        self._image_key = None
+        self._image_loader = AsyncThumbnailLoader(self, max_threads=1)
+        self._image_loader.ready.connect(self._on_image_ready)
         self._updating_time_slider = False
         self._syncing_controls = False
         self._baseline_style = "unknown"
@@ -687,30 +693,6 @@ class TrainingPage(QWidget):
         )
         self.preview_stack.addWidget(self.fallback_video_label)
 
-        try:
-            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-            from PySide6.QtMultimediaWidgets import QVideoWidget
-
-            self.player = QMediaPlayer(self)
-            self.audio = QAudioOutput(self)
-            self.audio.setVolume(0.5)
-            self.player.setAudioOutput(self.audio)
-            self.video_widget = QVideoWidget()
-            self.video_widget.setMinimumSize(480, 360)
-            self.video_widget.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-            )
-            self.player.setVideoOutput(self.video_widget)
-            self.player.errorOccurred.connect(self._on_player_error)
-            self.player.durationChanged.connect(self._on_duration_changed)
-            self.player.positionChanged.connect(self._on_position_changed)
-            self.preview_stack.addWidget(self.video_widget)
-        except Exception:
-            log.exception("Не удалось создать встроенный видеоплеер")
-            self.player = None
-            self.audio = None
-            self.video_widget = None
-
         left.addWidget(self.preview_stack, 1)
 
         playback = QHBoxLayout()
@@ -721,6 +703,8 @@ class TrainingPage(QWidget):
         self.open_btn.clicked.connect(self._open_external)
         self.file_info_label = QLabel("")
         self.file_info_label.setObjectName("hint")
+        self.file_info_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.file_info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         playback.addWidget(self.play_btn)
         playback.addWidget(self.open_btn)
         playback.addWidget(self.file_info_label, 1)
@@ -762,7 +746,7 @@ class TrainingPage(QWidget):
 
         panel = QWidget()
         panel.setObjectName("settingsCard")
-        panel.setFixedWidth(360)
+        panel.setMinimumWidth(300)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(14, 12, 14, 12)
         panel_layout.setSpacing(8)
@@ -896,7 +880,14 @@ class TrainingPage(QWidget):
         panel_layout.addWidget(self.status_label)
         panel_layout.addStretch(1)
 
-        body.addWidget(panel, 0)
+        panel_scroll = QScrollArea()
+        panel_scroll.setObjectName("trainingPanel")
+        panel_scroll.setWidgetResizable(True)
+        panel_scroll.setFixedWidth(360)
+        panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        panel_scroll.setStyleSheet("QScrollArea#trainingPanel { border: none; background: transparent; }")
+        panel_scroll.setWidget(panel)
+        body.addWidget(panel_scroll, 0)
         root.addLayout(body, 1)
 
     # ---------- загрузка и навигация ----------
@@ -1224,7 +1215,39 @@ class TrainingPage(QWidget):
             f"{format_duration(max(0, duration) / 1000.0)}"
         )
 
-    def _stop_video(self) -> None:
+    def _ensure_player(self) -> bool:
+        if self._player_checked:
+            return self.player is not None and self.video_widget is not None
+        self._player_checked = True
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            from PySide6.QtMultimediaWidgets import QVideoWidget
+
+            self.player = QMediaPlayer(self)
+            self.audio = QAudioOutput(self)
+            self.audio.setVolume(0.5)
+            self.player.setAudioOutput(self.audio)
+            self.video_widget = QVideoWidget()
+            self.video_widget.setMinimumSize(480, 360)
+            self.video_widget.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
+            self.player.setVideoOutput(self.video_widget)
+            self.player.errorOccurred.connect(self._on_player_error)
+            self.player.durationChanged.connect(self._on_duration_changed)
+            self.player.positionChanged.connect(self._on_position_changed)
+            self.preview_stack.addWidget(self.video_widget)
+        except Exception:
+            log.exception("Не удалось создать встроенный видеоплеер")
+            self.player = None
+            self.audio = None
+            self.video_widget = None
+
+        return self.player is not None and self.video_widget is not None
+
+    def _stop_media(self) -> None:
+        self._image_key = None
+        self._image_loader.clear_pending()
         if self.player is not None:
             try:
                 self.player.stop()
@@ -1232,6 +1255,14 @@ class TrainingPage(QWidget):
             except Exception:
                 pass
         self._reset_time_ui()
+
+    def _on_image_ready(self, key: tuple, data: bytes) -> None:
+        if key != self._image_key:
+            return
+        pixmap = QPixmap()
+        if data:
+            pixmap.loadFromData(data, "PNG")
+        self.image_preview.set_image(pixmap)
 
     def _model_text(self, photo, saved: bool = False) -> str:
         score = float(getattr(photo, "nsfw_score", 0.0) or 0.0)
@@ -1276,7 +1307,7 @@ class TrainingPage(QWidget):
 
     def _show_index(self) -> None:
         photo = self._current_photo()
-        self._stop_video()
+        self._stop_media()
         if photo is None:
             self.image_preview.clear_image()
             self.preview_stack.setCurrentWidget(self.image_preview)
@@ -1298,6 +1329,7 @@ class TrainingPage(QWidget):
         if photo.is_video and photo.duration:
             kind += f" · {format_duration(photo.duration)}"
         self.file_info_label.setText(f"{photo.path.name} · {kind}")
+        self.file_info_label.setToolTip(str(photo.path))
         saved = self.store.has_example(photo.cache_key)
         self.model_label.setText(self._model_text(photo, saved=saved))
         self._syncing_controls = True
@@ -1339,7 +1371,7 @@ class TrainingPage(QWidget):
         self.btn_next.setEnabled(self.pos < len(self.indices) - 1)
 
         if photo.is_video:
-            if self.player is not None and self.video_widget is not None:
+            if self._ensure_player():
                 self.preview_stack.setCurrentWidget(self.video_widget)
                 self.player.setSource(QUrl.fromLocalFile(str(photo.path)))
                 self.player.play()
@@ -1354,7 +1386,13 @@ class TrainingPage(QWidget):
                 self.preview_stack.setCurrentWidget(self.fallback_video_label)
         else:
             self.preview_stack.setCurrentWidget(self.image_preview)
-            self.image_preview.set_image(photo.path)
+            self.image_preview.clear_image()
+            self.image_preview.setText("Загрузка изображения…")
+            key = self._image_loader.key(photo.path, 2048)
+            self._image_key = key
+            data = self._image_loader.request(key, photo.path, 2048)
+            if data or self._image_loader.failed(key):
+                self._on_image_ready(key, data)
 
     def _toggle_playback(self) -> None:
         if self.player is None:
@@ -1554,4 +1592,4 @@ class TrainingPage(QWidget):
         return True
 
     def stop(self) -> None:
-        self._stop_video()
+        self._stop_media()

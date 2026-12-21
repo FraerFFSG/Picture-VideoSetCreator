@@ -41,12 +41,14 @@ def test_training_roundtrip_and_apply() -> None:
             live_vec = np.zeros(dim, dtype=np.float32); live_vec[0] = 1.0
             anime_vec = np.zeros(dim, dtype=np.float32); anime_vec[1] = 1.0
             dance_vec = np.zeros(dim, dtype=np.float32); dance_vec[2] = 1.0
+            talk_vec = np.zeros(dim, dtype=np.float32); talk_vec[3] = 1.0
             nsfw_vec = np.zeros(dim, dtype=np.float32); nsfw_vec[5] = 1.0
             p1 = make_photo("live1.jpg", live_vec)
             p2 = make_photo("live2.jpg", live_vec + 0.02 * nsfw_vec)
             p3 = make_photo("anime1.jpg", anime_vec)
             p4 = make_photo("nsfw1.jpg", nsfw_vec)
             p5 = make_photo("dance1.jpg", dance_vec)
+            p6 = make_photo("talk1.jpg", talk_vec)
 
             store.upsert(
                 p1, live_vec, "live", "dance", False,
@@ -61,7 +63,8 @@ def test_training_roundtrip_and_apply() -> None:
                          action_detail="nude")
             store.upsert(p5, dance_vec, "live", "dance", False,
                          view="fullbody")
-            check(store.count() == 5, f"example count: {store.count()}")
+            store.upsert(p6, talk_vec, "live", "talk", False)
+            check(store.count() == 6, f"example count: {store.count()}")
 
             adapter = store.train()
             check(adapter is not None, "adapter trained")
@@ -92,8 +95,8 @@ def test_training_roundtrip_and_apply() -> None:
                     f"style corrected to live: {blended}",
                 )
 
-            # Базовые вероятности действия: dance — индекс 0 в текущем
-            # каталоге (dance первый), unknown — последний.
+            # Адаптер корректирует ошибки между размеченными классами.
+            # Классы, отсутствующие в разметке, остаются за базовой моделью.
             from core.action import get_action_catalog
 
             catalog = get_action_catalog()
@@ -108,6 +111,11 @@ def test_training_roundtrip_and_apply() -> None:
                     int(np.argmax(blended_action)) == catalog.ids.index("dance"),
                     "action corrected to dance",
                 )
+            unseen = np.zeros(n + 1, dtype=np.float32)
+            unseen[catalog.ids.index("walk")] = 1.0
+            retained = training.apply_action_adapter(p5, unseen)
+            check(retained is not None and np.allclose(retained, unseen),
+                  "unlabelled action remains under the base model")
 
             score = training.apply_nsfw_adapter(p4, 0.05)
             check(score is not None and score > 0.05, f"nsfw score: {score}")
@@ -128,8 +136,8 @@ def test_training_roundtrip_and_apply() -> None:
             reloaded = training._read_adapter_file(store.adapter_path)
             check(reloaded is not None, "adapter reloaded from disk")
             persisted = store.load()
-            check(len(persisted[0]) == 5, "examples persisted")
-            check(persisted[1].shape == (5, dim), "embeddings persisted")
+            check(len(persisted[0]) == 6, "examples persisted")
+            check(persisted[1].shape == (6, dim), "embeddings persisted")
 
             # Интеграция с _apply_cache: базовые вероятности в кэше
             # заменяются результатом адаптера.

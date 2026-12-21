@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.video import format_duration
+from ui.thumbnails import AsyncThumbnailLoader
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +77,10 @@ class LightboxDialog(QDialog):
         self.player = None
         self.audio = None
         self.video_widget = None
+        self._player_checked = False
+        self._image_key = None
+        self._image_loader = AsyncThumbnailLoader(self, max_threads=1)
+        self._image_loader.ready.connect(self._on_image_ready)
         self.setWindowTitle("Просмотр сета")
         self.resize(1000, 740)
         self.setMinimumSize(720, 520)
@@ -85,6 +90,8 @@ class LightboxDialog(QDialog):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
         self.title_label = QLabel("")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.title_label.setObjectName("pageTitle")
         layout.addWidget(self.title_label)
         self.details_label = QLabel("")
@@ -101,23 +108,6 @@ class LightboxDialog(QDialog):
             "background:#101217;border:1px solid #2b303a;border-radius:8px;"
         )
         self.stack.addWidget(self.video_fallback)
-        try:
-            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-            from PySide6.QtMultimediaWidgets import QVideoWidget
-
-            self.player = QMediaPlayer(self)
-            self.audio = QAudioOutput(self)
-            self.audio.setVolume(0.5)
-            self.player.setAudioOutput(self.audio)
-            self.video_widget = QVideoWidget()
-            self.video_widget.setMinimumSize(480, 320)
-            self.player.setVideoOutput(self.video_widget)
-            self.stack.addWidget(self.video_widget)
-        except Exception:
-            log.exception("Не удалось создать видеоплеер в окне просмотра")
-            self.player = None
-            self.audio = None
-            self.video_widget = None
         layout.addWidget(self.stack, 1)
 
         controls = QHBoxLayout()
@@ -150,7 +140,49 @@ class LightboxDialog(QDialog):
             return None
         return self.photos[self.indices[self.pos]]
 
-    def _stop_video(self) -> None:
+    def _ensure_player(self) -> bool:
+        if not self._player_checked:
+            self._player_checked = True
+            try:
+                from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+                from PySide6.QtMultimediaWidgets import QVideoWidget
+
+                self.player = QMediaPlayer(self)
+                self.audio = QAudioOutput(self)
+                self.audio.setVolume(0.5)
+                self.player.setAudioOutput(self.audio)
+                self.video_widget = QVideoWidget()
+                self.video_widget.setMinimumSize(480, 320)
+                self.player.setVideoOutput(self.video_widget)
+                self.player.errorOccurred.connect(self._on_video_error)
+                self.stack.addWidget(self.video_widget)
+            except Exception:
+                log.exception("Не удалось создать видеоплеер в окне просмотра")
+                self.player = None
+        return self.player is not None and self.video_widget is not None
+
+    def _on_video_error(self, *_args) -> None:
+        photo = self._photo()
+        if photo is None or not photo.is_video:
+            return
+        self.stack.setCurrentWidget(self.video_fallback)
+        self.video_fallback.setText(
+            "Не удалось воспроизвести видео.\nНажмите «Открыть во внешнем»."
+        )
+        self.play_btn.setEnabled(False)
+        log.warning("Ошибка воспроизведения %s: %s", photo.path, self.player.errorString())
+
+    def _on_image_ready(self, key: tuple, data: bytes) -> None:
+        if key != self._image_key:
+            return
+        pixmap = QPixmap()
+        if data:
+            pixmap.loadFromData(data, "PNG")
+        self.image_view.set_source(pixmap)
+
+    def _stop_media(self) -> None:
+        self._image_key = None
+        self._image_loader.clear_pending()
         if self.player is not None:
             try:
                 self.player.stop()
@@ -160,7 +192,7 @@ class LightboxDialog(QDialog):
         self.play_btn.setEnabled(False)
 
     def _show_current(self) -> None:
-        self._stop_video()
+        self._stop_media()
         if not self.indices:
             self.title_label.setText("Нет файлов для просмотра")
             self.details_label.setText("")
@@ -186,7 +218,7 @@ class LightboxDialog(QDialog):
         self.details_label.setText("  ·  ".join(details))
         self.open_btn.setEnabled(True)
         if photo.is_video:
-            if self.player is not None and self.video_widget is not None:
+            if self._ensure_player():
                 self.stack.setCurrentWidget(self.video_widget)
                 self.player.setSource(QUrl.fromLocalFile(str(photo.path)))
                 self.player.play()
@@ -200,8 +232,15 @@ class LightboxDialog(QDialog):
                 )
         else:
             self.stack.setCurrentWidget(self.image_view)
-            pixmap = QPixmap(str(photo.path))
-            self.image_view.set_source(pixmap)
+            self.image_view.clear_source()
+            self.image_view.setText("Загрузка изображения…")
+            key = self._image_loader.key(photo.path, 2048)
+            self._image_key = key
+            data = self._image_loader.request(key, photo.path, 2048)
+            if data:
+                self._on_image_ready(key, data)
+            elif self._image_loader.failed(key):
+                self._on_image_ready(key, b"")
 
     def _go(self, delta: int) -> None:
         if not self.indices:
@@ -255,13 +294,13 @@ class LightboxDialog(QDialog):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        self._stop_video()
+        self._stop_media()
         super().closeEvent(event)
 
     def accept(self) -> None:
-        self._stop_video()
+        self._stop_media()
         super().accept()
 
     def reject(self) -> None:
-        self._stop_video()
+        self._stop_media()
         super().reject()

@@ -158,8 +158,10 @@ def test_move_with_template() -> None:
         for index in range(2):
             path = folder / f"img_{index}.jpg"
             path.write_bytes(b"data")
+            stat = path.stat()
             photos.append(
-                Photo(path=path, rel=path.name, mtime=0.0, size=4)
+                Photo(path=path, rel=path.name, mtime=stat.st_mtime,
+                      mtime_ns=stat.st_mtime_ns, size=stat.st_size)
             )
         photo_set = PhotoSet(
             members=[0, 1],
@@ -193,7 +195,8 @@ def test_move_with_template() -> None:
             Photo(
                 path=folder / f"img_{index}.jpg",
                 rel=f"img_{index}.jpg",
-                mtime=0.0,
+                mtime=(folder / f"img_{index}.jpg").stat().st_mtime,
+                mtime_ns=(folder / f"img_{index}.jpg").stat().st_mtime_ns,
                 size=4,
             )
             for index in range(2)

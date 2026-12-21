@@ -47,7 +47,6 @@ def main() -> int:
     window._fill_table()
     window._update_summary()
     window.status_label.setText("Готово")
-    window.progress.setValue(100)
     window.show()
     app.processEvents()
     out = BASE / "Tools" / "ui_preview.png"

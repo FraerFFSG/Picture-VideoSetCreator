@@ -61,6 +61,7 @@ class Photo:
     has_text: bool = False
     text_score: float = 0.0
     text_lines: int = 0
+    text_signature: str = ""
     width: int = 0
     height: int = 0
     kind: str = "photo"  # photo | video
@@ -76,6 +77,8 @@ class Photo:
     mtime_ns: int = 0
     manual_labels: bool = False
     recognition_vectors: Optional[np.ndarray] = None
+    _identity_token: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    _identity_key: str = field(default="", init=False, repr=False, compare=False)
 
     @property
     def is_video(self) -> bool:
@@ -83,7 +86,13 @@ class Photo:
 
     @property
     def cache_key(self) -> str:
-        return media_key(self.path, self.size, self.mtime_ns or round(self.mtime * 1e9))
+        mtime_ns = self.mtime_ns or round(self.mtime * 1e9)
+        token = (self.path, self.size, mtime_ns,
+                 None if self.path.is_absolute() else Path.cwd())
+        if token != self._identity_token:
+            self._identity_key = media_key(self.path, self.size, mtime_ns)
+            self._identity_token = token
+        return self._identity_key
 
 
 @dataclass
@@ -115,12 +124,12 @@ class PhotoSet:
         return len(self.members)
 
     def sample_paths(self, photos: list[Photo], limit: int = 6) -> list[Path]:
-        ordered = [self.medoid] + [i for i in self.members if i != self.medoid]
-        return [photos[i].path for i in ordered[:limit]]
+        return [photos[i].path for i in self.sample_indices(limit)]
 
     def sample_indices(self, limit: int = 8) -> list[int]:
-        ordered = [self.medoid] + [i for i in self.members if i != self.medoid]
-        return ordered[:limit]
+        ordered = ([self.medoid] if self.medoid in self.members else [])
+        ordered += [i for i in self.members if i != self.medoid]
+        return ordered[:max(0, int(limit))]
 
 
 @dataclass

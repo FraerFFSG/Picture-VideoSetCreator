@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import shutil
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 # Корень портативной сборки: <root>/App/core/config.py
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -92,7 +97,7 @@ class Settings:
     quality_bright: float = 230.0
     quality_detect_screenshots: bool = True
     split_by_clothing_color: bool = True
-    split_by_text: bool = True
+    split_by_text: bool = False
     find_duplicates_first: bool = True
     duplicate_max_distance: int = 6
     weight_semantic: float = 0.45
@@ -124,6 +129,8 @@ class Settings:
     vlm_nsfw_high: float = 0.75
     vlm_gpu_layers: int = 99
     window_geometry: str = ""
+    sets_splitter_state: str = ""
+    leftovers_splitter_state: str = ""
     preview_tile_size: int = 84
     leftover_tile_size: int = 72
     last_folder: str = ""
@@ -220,12 +227,46 @@ class Settings:
             44, min(140, int(self.leftover_tile_size or 72))
         )
         self.window_geometry = str(self.window_geometry or "")[:8192]
+        self.sets_splitter_state = str(self.sets_splitter_state or "")[:8192]
+        self.leftovers_splitter_state = str(self.leftovers_splitter_state or "")[:8192]
         if self.device not in ("auto", "gpu", "cpu"):
             self.device = "auto"
         return self
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Settings":
+        """Recover valid fields independently when a settings file is damaged."""
+        defaults = cls()
+        values = {}
+        for name, default in defaults.to_dict().items():
+            if name not in data:
+                continue
+            value = data[name]
+            try:
+                if isinstance(default, bool):
+                    if isinstance(value, str):
+                        value = value.strip().lower()
+                        if value not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
+                            raise ValueError("invalid boolean")
+                        value = value in ("true", "yes", "on", "1")
+                    elif value not in (True, False, 0, 1):
+                        raise ValueError("invalid boolean")
+                    else:
+                        value = bool(value)
+                elif isinstance(default, (int, float)):
+                    if isinstance(value, bool) or not math.isfinite(float(value)):
+                        raise ValueError("invalid number")
+                    value = type(default)(value)
+                elif isinstance(default, str):
+                    if not isinstance(value, str):
+                        raise ValueError("invalid string")
+                values[name] = value
+            except (TypeError, ValueError, OverflowError):
+                log.warning("Некорректный параметр %s: использовано значение по умолчанию", name)
+        return cls(**values).clamp()
 
 
 def ensure_dirs() -> None:
@@ -254,42 +295,56 @@ def cleanup_temp_dir() -> None:
 
 def load_settings() -> Settings:
     ensure_dirs()
-    if SETTINGS_PATH.exists():
+    data = {}
+    for path in (SETTINGS_PATH, SETTINGS_PATH.with_suffix(".json.bak")):
         try:
-            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, dict):
+                raise ValueError("settings must be an object")
         except (OSError, ValueError):
-            data = {}
-        known = {f for f in Settings.__dataclass_fields__}
-        # Миграция старых настроек: раньше был один общий минимум (9) и не
-        # было отдельного минимума для видео. Старое значение по умолчанию
-        # переводим на новый фото-минимум 7, а видео получает 3.
-        if "min_video_set_size" not in data:
-            if (
-                "min_set_size" in data
-                and int(data.get("min_set_size", OLD_DEFAULT_MIN_SET))
-                == OLD_DEFAULT_MIN_SET
-            ):
-                data["min_set_size"] = DEFAULT_MIN_SET
-            data["min_video_set_size"] = DEFAULT_MIN_VIDEO_SET
-        data = {k: v for k, v in data.items() if k in known}
-        default_vlm = Settings()
-        for field_name, default_value in (
-            ("vlm_model_path", default_vlm.vlm_model_path),
-            ("vlm_mmproj_path", default_vlm.vlm_mmproj_path),
-            ("vlm_server_path", default_vlm.vlm_server_path),
-        ):
-            value = str(data.get(field_name) or "")
-            if not value or "llmmodel" in value.lower():
-                data[field_name] = default_value
-        return Settings(**data).clamp()
-    return Settings()
+            continue
+        data = raw
+        if path != SETTINGS_PATH:
+            log.warning("Настройки восстановлены из %s", path.name)
+        break
+    settings = Settings.from_dict(data)
+    if "min_video_set_size" not in data and settings.min_set_size == OLD_DEFAULT_MIN_SET:
+        settings.min_set_size = DEFAULT_MIN_SET
+    defaults = Settings()
+    for name in ("vlm_model_path", "vlm_mmproj_path", "vlm_server_path"):
+        value = getattr(settings, name)
+        if not value or "llmmodel" in value.lower():
+            setattr(settings, name, getattr(defaults, name))
+    return settings
+
+
+def _atomic_json(path: Path, data: dict) -> None:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temp_path = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def save_settings(settings: Settings) -> None:
     ensure_dirs()
-    tmp = SETTINGS_PATH.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(settings.to_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp.replace(SETTINGS_PATH)
+    data = settings.to_dict()
+    try:
+        previous = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        previous = None
+    if previous == data:
+        return
+    if isinstance(previous, dict):
+        try:
+            _atomic_json(SETTINGS_PATH.with_suffix(".json.bak"), previous)
+        except (OSError, ValueError):
+            log.warning("Не удалось обновить резервную копию настроек", exc_info=True)
+    _atomic_json(SETTINGS_PATH, data)

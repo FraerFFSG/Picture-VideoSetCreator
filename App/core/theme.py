@@ -54,7 +54,7 @@ from .training import (
 )
 from . import video as video_lib
 from .sqlite_cache import SqliteJsonStore
-from .text_detect import TextDetector
+from .text_detect import TextDetector, clear_text_flags
 from .vlm import get_vlm_client, vlm_status
 
 YOLOS_ID = "hustvl/yolos-tiny"
@@ -615,6 +615,9 @@ class ThemeAnalyzer:
 
     def _ensure_text(self, photos: list[Photo], should_cancel=None) -> None:
         """Определить фото/кадры с текстом (эвристика по компонентам букв)."""
+        if not getattr(getattr(self, "settings", None), "split_by_text", True):
+            clear_text_flags(photos)
+            return
         signature = f"text-v1|{getattr(self.text_detector, 'signature', '1')}"
         todo: list[Photo] = []
         for photo in photos:
@@ -1074,6 +1077,7 @@ class ThemeAnalyzer:
             photo.has_text = bool(data.get("has_text", False))
             photo.text_score = float(data.get("text_score", 0.0) or 0.0)
             photo.text_lines = int(data.get("text_lines", 0) or 0)
+            photo.text_signature = str(data.get("text_sig", ""))
 
             # NSFW: ансамбль (Falconsai + zero-shot + VLM) + обучаемый адаптер.
             base_score = float(data.get("nsfw_score", 0.0))
@@ -1105,6 +1109,8 @@ class ThemeAnalyzer:
             if photo.style in ANIMATED_STYLES:
                 photo.people_count, photo.selfie, photo.pose = 0, False, "none"
                 photo.theme, photo.theme_label, photo.pose_label = "unknown", "—", ""
+        if not getattr(getattr(self, "settings", None), "split_by_text", True):
+            clear_text_flags(photos)
 
 
 def _group_label(theme: str, pose: str) -> str:
