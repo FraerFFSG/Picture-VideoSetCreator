@@ -60,16 +60,20 @@ section{padding:76px 0 0}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:13px 16px 13px 0;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-weight:650;width:38%}
-.setup{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:48px;align-items:start}
+.three{grid-template-columns:repeat(3,1fr)}
+.note{margin-top:24px;max-width:44em;color:var(--soft)}
+details{margin-top:32px}
+summary{cursor:pointer;font-weight:650;margin-bottom:18px;color:var(--cobalt)}
+details .code{max-width:46em}
 .code{background:var(--deep);color:#e9effc;border-radius:4px;padding:20px 22px}
 .code pre{margin:0 0 18px;overflow-x:auto;font:400 .92rem/1.8 Consolas,"Cascadia Mono",monospace}
 .code button{background:#eef2fc;color:#141c33;padding:12px 18px}
 .code button:hover{background:#cdd7f2}
-.setup ul,.limits{margin:0;padding-left:1.1em}
-.setup li,.limits li{margin-bottom:12px}
+.limits{margin:0;padding-left:1.1em}
+.limits li{margin-bottom:12px}
 .limits{max-width:44em}
 footer{margin-top:84px;border-top:1px solid var(--line);padding:26px 0 40px;display:flex;flex-wrap:wrap;gap:10px 28px}
-@media(max-width:860px){.steps{grid-template-columns:1fr 1fr}.setup{grid-template-columns:minmax(0,1fr);gap:28px}}
+@media(max-width:860px){.steps{grid-template-columns:1fr 1fr}.three{grid-template-columns:1fr}}
 @media(max-width:600px){body{font-size:17px}.can,.steps{grid-template-columns:1fr}.hero{padding-top:20px}.adult{grid-template-columns:1fr;gap:12px;padding:24px}section{padding-top:60px}.adult{margin-top:60px}.brand span{font-size:.95rem}}
 @media(prefers-reduced-motion:reduce){.tile,.folder{transition:none!important}html{scroll-behavior:auto}}
 </style>
@@ -84,7 +88,7 @@ footer{margin-top:84px;border-top:1px solid var(--line);padding:26px 0 40px;disp
 <div class="wrap hero">
   <h1>Собирает кучу фото и видео в готовые сеты</h1>
   <p class="lead">Приложение для Windows находит кадры одной съёмки по людям, одежде, позе и действию, а потом раскладывает их по папкам с понятными названиями. Файлы не покидают ваш компьютер.</p>
-  <div class="go"><a class="btn" href="#install">Установить</a><a href="MANUAL.md" id="manual">Подробное руководство</a></div>
+  <div class="go"><a class="btn" href="https://github.com/FraerFFSG/Picture-VideoSetCreator/releases/latest">Скачать для Windows</a><a href="#install">Как установить</a><a href="MANUAL.md" id="manual">Подробное руководство</a></div>
 </div>
 
 <div class="demo">
@@ -134,19 +138,21 @@ footer{margin-top:84px;border-top:1px solid var(--line);padding:26px 0 40px;disp
 
 <section class="wrap" id="install">
   <h2>Установка</h2>
-  <div class="setup">
+  <ol class="steps three">
+    <li><h3>Скачайте установщик</h3><p><a href="https://github.com/FraerFFSG/Picture-VideoSetCreator/releases/latest">Последний релиз на GitHub</a>. Файл небольшой, около 16 МБ. Отдельный Python и права администратора не нужны.</p></li>
+    <li><h3>Выберите вариант</h3><p>С видеокартой NVIDIA нужно около 10 ГБ на диске, без неё около 7 ГБ. На процессоре анализ в 5–8 раз медленнее.</p></li>
+    <li><h3>Дождитесь загрузки</h3><p>Библиотеки, ffmpeg и модели скачаются сами. Потом приложение работает без интернета.</p></li>
+  </ol>
+  <p class="note">Подходит Windows 10 и 11 x64. У файла нет платной цифровой подписи, поэтому Windows может показать предупреждение: нажмите «Подробнее», затем «Выполнить в любом случае».</p>
+  <details>
+    <summary>Запустить из исходного кода</summary>
     <div class="code"><pre id="cmd">git clone https://github.com/FraerFFSG/Picture-VideoSetCreator.git
 cd Picture-VideoSetCreator
 python -m pip install -r requirements.txt
 python Tools\download_models.py
 python App\main.py</pre><button class="btn" id="copy" type="button">Скопировать команды</button></div>
-    <ul>
-      <li>Нужны Windows 10 или 11 x64, Python 3.15 и около 9 ГБ на диске.</li>
-      <li>Видеокарта NVIDIA с 4 ГБ памяти ускоряет работу. Без неё анализ идёт на процессоре в 5–8 раз медленнее.</li>
-      <li>Для видео положите <code>ffmpeg.exe</code> и <code>ffprobe.exe</code> в папку <code>Runtime\ffmpeg</code>.</li>
-      <li>Поддерживаются JPG, PNG, WEBP, MP4, MOV и M4V.</li>
-    </ul>
-  </div>
+    <p class="note">Нужен Python 3.15. Для видео положите <code>ffmpeg.exe</code> и <code>ffprobe.exe</code> в папку <code>Runtime\ffmpeg</code>.</p>
+  </details>
 </section>
 
 <section class="wrap">
