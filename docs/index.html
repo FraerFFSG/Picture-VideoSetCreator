@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Picture-VideoSetCreator: фото и видео, разобранные по сетам</title>
+<meta name="description" content="Приложение для Windows, которое собирает фото и короткие видео в сеты по людям, одежде, позе и действию. Работает локально.">
+<meta property="og:title" content="Picture-VideoSetCreator">
+<meta property="og:description" content="Разбирает папку с фото и видео на сеты. Всё считается на вашем компьютере.">
+<link rel="icon" href="icon.png">
+<style>
+@font-face{font-family:Unbounded;src:url(fonts/unbounded-cyrillic-wght-normal.woff2) format("woff2");font-weight:200 900;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Unbounded;src:url(fonts/unbounded-latin-wght-normal.woff2) format("woff2");font-weight:200 900;font-display:swap;unicode-range:U+0000-00FF,U+2000-206F}
+@font-face{font-family:Golos;src:url(fonts/golos-text-cyrillic-wght-normal.woff2) format("woff2");font-weight:400 900;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Golos;src:url(fonts/golos-text-latin-wght-normal.woff2) format("woff2");font-weight:400 900;font-display:swap;unicode-range:U+0000-00FF,U+2000-206F}
+:root{--table:#dbe5f3;--sheet:#f7faff;--ink:#1a2547;--soft:#4b5877;--cobalt:#2a3fc4;--line:#a9b9d6}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--table);color:var(--ink);font:400 18px/1.6 Golos,"Segoe UI",sans-serif}
+.wrap{width:min(1120px,100% - 40px);margin-inline:auto}
+a{color:var(--cobalt);text-underline-offset:.18em}
+:focus-visible{outline:3px solid var(--cobalt);outline-offset:3px}
+h1,h2{font-family:Unbounded,"Segoe UI",sans-serif;text-wrap:balance;margin:0}
+h1{font-weight:700;font-size:clamp(1.9rem,5.2vw,3.7rem);line-height:1.12;letter-spacing:-.02em;max-width:17em}
+h2{font-weight:600;font-size:clamp(1.35rem,2.6vw,1.95rem);line-height:1.25;margin-bottom:28px}
+h3{font-size:1.1rem;font-weight:650;margin:0 0 4px}
+p{margin:0}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:22px 0}
+.brand{display:flex;gap:12px;align-items:center;font-weight:600}
+.top>a{white-space:nowrap}
+.brand img{width:32px;height:32px}
+.hero{padding:44px 0 36px}
+.lead{max-width:38em;margin-top:22px;font-size:1.15rem;color:var(--soft)}
+.go{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;margin-top:28px}
+.btn{display:inline-block;font:600 1rem/1 Golos,"Segoe UI",sans-serif;padding:16px 24px;border:0;border-radius:4px;background:var(--cobalt);color:#fff;text-decoration:none;cursor:pointer}
+.btn:hover{background:#1d2e9c}
+.demo{background:var(--sheet);border-block:1px solid var(--line);padding:26px 0 30px}
+.demo-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px}
+.demo-bar p{font-weight:550;max-width:36em}
+.board{position:relative;margin-top:22px}
+.tile{position:absolute;left:0;top:0;border-radius:3px;overflow:hidden;box-shadow:0 0 0 3px #fff,0 2px 5px 3px rgba(26,37,71,.22);transition:transform .75s cubic-bezier(.3,.9,.3,1)}
+.tile svg{display:block;width:100%;height:100%}
+.folder{position:absolute;opacity:0;transition:opacity .3s;line-height:1.3}
+.sorted .folder{opacity:1;transition-delay:.5s}
+.folder b{display:block;font-weight:650}
+.folder span{font-size:.92rem;color:var(--soft)}
+section{padding:76px 0 0}
+.steps{list-style:none;counter-reset:s;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,1fr);gap:28px}
+.steps li{counter-increment:s;border-top:3px solid var(--cobalt);padding-top:16px}
+.steps li::before{content:counter(s);display:block;font:600 1.5rem/1 Unbounded,sans-serif;color:var(--cobalt);margin-bottom:14px}
+.steps p,.can p{color:var(--soft)}
+.can{display:grid;grid-template-columns:1fr 1fr;gap:28px 56px;margin:0}
+.can div{max-width:32em}
+.can dt{font-weight:650;font-size:1.1rem}
+.can dd{margin:4px 0 0;color:var(--soft)}
+.adult{display:grid;grid-template-columns:auto 1fr;gap:24px;align-items:center;background:var(--ink);color:#fff;padding:28px 32px;margin-top:76px;border-radius:4px}
+.adult strong{font:700 2.2rem/1 Unbounded,sans-serif}
+.adult p{max-width:44em}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:13px 16px 13px 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:650;width:38%}
+.setup{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:48px;align-items:start}
+.code{background:var(--ink);color:#e9effc;border-radius:4px;padding:20px 22px}
+.code pre{margin:0 0 18px;overflow-x:auto;font:400 .92rem/1.8 Consolas,"Cascadia Mono",monospace}
+.code button{background:#fff;color:var(--ink);padding:12px 18px}
+.code button:hover{background:var(--table)}
+.setup ul,.limits{margin:0;padding-left:1.1em}
+.setup li,.limits li{margin-bottom:12px}
+.limits{max-width:44em}
+footer{margin-top:84px;border-top:1px solid var(--line);padding:26px 0 40px;display:flex;flex-wrap:wrap;gap:10px 28px}
+@media(max-width:860px){.steps{grid-template-columns:1fr 1fr}.setup{grid-template-columns:minmax(0,1fr);gap:28px}}
+@media(max-width:600px){body{font-size:17px}.can,.steps{grid-template-columns:1fr}.hero{padding-top:20px}.adult{grid-template-columns:1fr;gap:12px;padding:24px}section{padding-top:60px}.adult{margin-top:60px}.brand span{font-size:.95rem}}
+@media(prefers-reduced-motion:reduce){.tile,.folder{transition:none!important}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header class="wrap top">
+  <div class="brand"><img src="icon.png" alt=""><span>Picture-VideoSetCreator</span></div>
+  <a href="https://github.com/FraerFFSG/Picture-VideoSetCreator">Код на GitHub</a>
+</header>
+
+<main>
+<div class="wrap hero">
+  <h1>Собирает кучу фото и видео в готовые сеты</h1>
+  <p class="lead">Приложение для Windows находит кадры одной съёмки по людям, одежде, позе и действию, а потом раскладывает их по папкам с понятными названиями. Файлы не покидают ваш компьютер.</p>
+  <div class="go"><a class="btn" href="#install">Установить</a><a href="MANUAL.md" id="manual">Подробное руководство</a></div>
+</div>
+
+<div class="demo">
+  <div class="wrap">
+    <div class="demo-bar">
+      <p id="state" aria-live="polite"></p>
+      <button class="btn" id="sort" type="button">Разобрать по сетам</button>
+    </div>
+    <div class="board" id="board" role="img" aria-label="Схема: 14 разбросанных кадров собираются в три сета по одежде, два кадра остаются вне сетов"></div>
+  </div>
+</div>
+
+<section class="wrap">
+  <h2>Что происходит при сканировании</h2>
+  <ol class="steps">
+    <li><h3>Смотрит на кадры</h3><p>Находит людей, отделяет верх и низ одежды от фона. Из видео берёт кадры по всему ролику.</p></li>
+    <li><h3>Ищет отличия</h3><p>Убирает общее для всей папки, например одного и того же человека, и сравнивает то, что меняется.</p></li>
+    <li><h3>Собирает сеты</h3><p>Сначала группирует самые похожие кадры, затем осторожно добавляет к ним остальные.</p></li>
+    <li><h3>Оставляет сомнения вам</h3><p>Неясные кадры попадают в блок «Вне сетов», а не в случайную папку.</p></li>
+  </ol>
+</section>
+
+<section class="wrap">
+  <h2>Что можно сделать дальше</h2>
+  <dl class="can">
+    <div><dt>Поправить мышью</dt><dd>Перетащите кадр в другой сет, объедините или переименуйте сеты. Действия можно отменить.</dd></div>
+    <div><dt>Разложить и вернуть обратно</dt><dd>Перед перемещением видны точные пути. Существующие файлы не перезаписываются, раскладка отменяется кнопкой.</dd></div>
+    <div><dt>Убрать лишнее</dt><dd>Приложение находит точные копии, похожие и некачественные кадры, а также фото с текстом.</dd></div>
+    <div><dt>Научить на своих примерах</dt><dd>Отметьте, что на кадре на самом деле. Ваши метки важнее ответа модели.</dd></div>
+  </dl>
+</section>
+
+<div class="wrap"><div class="adult"><strong>18+</strong><p>Среди категорий распознавания есть NSFW. Приложение отделяет такие файлы и не смешивает их с обычными сетами. В репозитории нет изображений и видео, только код и названия категорий.</p></div></div>
+
+<section class="wrap">
+  <h2>Какие модели работают внутри</h2>
+  <table>
+    <tr><th scope="row">SigLIP и DINOv2</th><td>Сходство кадров, стиль, действия на фото</td></tr>
+    <tr><th scope="row">SegFormer B2 Clothes</th><td>Верх и низ одежды</td></tr>
+    <tr><th scope="row">YOLOS-tiny</th><td>Число людей, без распознавания лиц</td></tr>
+    <tr><th scope="row">X-CLIP</th><td>Действия на видео</td></tr>
+    <tr><th scope="row">Falconsai NSFW</th><td>Отделение NSFW</td></tr>
+    <tr><th scope="row">BLIP</th><td>Слова для названий папок</td></tr>
+    <tr><th scope="row">Qwen3.5-9B</th><td>Проверка спорных файлов, по желанию</td></tr>
+  </table>
+</section>
+
+<section class="wrap" id="install">
+  <h2>Установка</h2>
+  <div class="setup">
+    <div class="code"><pre id="cmd">git clone https://github.com/FraerFFSG/Picture-VideoSetCreator.git
+cd Picture-VideoSetCreator
+python -m pip install -r requirements.txt
+python Tools\download_models.py
+python App\main.py</pre><button class="btn" id="copy" type="button">Скопировать команды</button></div>
+    <ul>
+      <li>Нужны Windows 10 или 11 x64, Python 3.15 и около 9 ГБ на диске.</li>
+      <li>Видеокарта NVIDIA с 4 ГБ памяти ускоряет работу. Без неё анализ идёт на процессоре в 5–8 раз медленнее.</li>
+      <li>Для видео положите <code>ffmpeg.exe</code> и <code>ffprobe.exe</code> в папку <code>Runtime\ffmpeg</code>.</li>
+      <li>Поддерживаются JPG, PNG, WEBP, MP4, MOV и M4V.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>О чём стоит знать заранее</h2>
+  <ul class="limits">
+    <li>Действия на кадрах распознаются с ошибками, поэтому на группировку они влияют мягко. Точность растёт, если добавить свои примеры.</li>
+    <li>Группировка настраивалась на небольшой размеченной коллекции. На ваших папках качество может отличаться.</li>
+  </ul>
+</section>
+</main>
+
+<footer class="wrap">
+  <a href="https://github.com/FraerFFSG/Picture-VideoSetCreator">Репозиторий</a>
+  <a href="https://github.com/FraerFFSG/Picture-VideoSetCreator/blob/main/docs/MANUAL.md">Руководство</a>
+  <a href="https://github.com/FraerFFSG/Picture-VideoSetCreator/issues">Сообщить об ошибке</a>
+</footer>
+
+<script>
+document.getElementById('manual').href='https://github.com/FraerFFSG/Picture-VideoSetCreator/blob/main/docs/MANUAL.md';
+(function(){
+  var board=document.getElementById('board'),button=document.getElementById('sort'),state=document.getElementById('state');
+  // Same outfit = same set, whatever the background is.
+  var outfits=[
+    {top:'#e2483d',low:'#22305e',hair:'#3b2a25',name:'park_solo',note:'красный верх, синий низ'},
+    {top:'#f0b429',low:'#f7f3e8',hair:'#7a3f1d',name:'studio_dance',note:'жёлтый верх, белый низ'},
+    {top:'#188a7d',low:'#188a7d',hair:'#1f1f2b',name:'beach_solo',note:'зелёное платье',dress:true}];
+  var odd=[{top:'#8a5bc7',low:'#3d3d4d',hair:'#c78b3c'},{top:'#f3a6bd',low:'#7b8794',hair:'#4c2c20'}];
+  var scenes=['park','studio','beach','city'];
+  function scene(k){
+    if(k==='park')return '<rect width="90" height="120" fill="#bfe0f2"/><circle cx="16" cy="58" r="20" fill="#6fae6a"/><circle cx="76" cy="52" r="24" fill="#5c9c5c"/><rect y="78" width="90" height="42" fill="#94c57c"/>';
+    if(k==='studio')return '<rect width="90" height="120" fill="#cfcadb"/><path d="M0 88Q45 78 90 88V120H0Z" fill="#b8b1c9"/>';
+    if(k==='beach')return '<rect width="90" height="120" fill="#a9ddec"/><rect y="56" width="90" height="26" fill="#4fa9c9"/><rect y="80" width="90" height="40" fill="#efd9a8"/><circle cx="74" cy="20" r="9" fill="#ffe28a"/>';
+    return '<rect width="90" height="120" fill="#d5dbe6"/><path d="M4 96V34h20v62zM30 96V48h16v48zM62 96V26h22v70z" fill="#93a0b8"/><rect y="94" width="90" height="26" fill="#6e7a92"/>';
+  }
+  function person(o,pose){
+    var skin='#eebf9f',arms=['M35 53L24 76M55 53L66 76','M35 53L20 36M55 53L70 36','M35 53L22 64L34 74M55 53L68 34','M35 53L24 64L35 73M55 53L66 64L55 73'][pose];
+    var legs=pose===1?'M40 80L30 112M50 80L62 110':'M41 80L40 113M49 80L50 113';
+    var body=o.dress?'<path d="M36 48H54L62 92H28Z" fill="'+o.top+'"/>':'<path d="'+legs+'" stroke="'+o.low+'" stroke-width="9" fill="none"/><path d="M35 48H55L53 80H37Z" fill="'+o.top+'"/>';
+    var shin=o.dress?'<path d="'+legs+'" stroke="'+skin+'" stroke-width="6" fill="none"/>':'';
+    return '<g stroke-linecap="round" stroke-linejoin="round"><path d="'+arms+'" stroke="'+skin+'" stroke-width="6" fill="none"/>'+shin+body+'<path d="M34 34a11 12 0 0 1 22 0v10H34z" fill="'+o.hair+'"/><circle cx="45" cy="35" r="8.5" fill="'+skin+'"/><path d="M36 33q9-9 18 0q-1-9-9-9t-9 9z" fill="'+o.hair+'"/></g>';
+  }
+  var items=[];
+  for(var s=0;s<3;s++)for(var i=0;i<4;i++)items.push({o:outfits[s],set:s,k:i,scene:scenes[(i+s)%4],pose:(i+s)%4});
+  items.push({o:odd[0],set:3,k:0,scene:'city',pose:0},{o:odd[1],set:3,k:1,scene:'park',pose:2});
+  var order=[5,0,12,9,3,7,10,1,4,13,8,2,11,6];
+  items.forEach(function(t,n){
+    var el=document.createElement('div');el.className='tile';
+    el.innerHTML='<svg viewBox="0 0 90 120" preserveAspectRatio="xMidYMid slice" aria-hidden="true">'+scene(t.scene)+person(t.o,t.pose)+'</svg>';
+    t.el=el;t.slot=order.indexOf(n);board.appendChild(el);
+  });
+  var labels=outfits.map(function(o){return [o.name,'4 файла, '+o.note]}).concat([['Вне сетов','2 файла без пары']]).map(function(l){
+    var f=document.createElement('div');f.className='folder';
+    var b=document.createElement('b'),p=document.createElement('span');b.textContent=l[0];p.textContent=l[1];f.append(b,p);board.appendChild(f);return f});
+  var sorted=false;
+  function noise(n){var x=Math.sin(n*91.7+3.1)*4375.5;return x-Math.floor(x)}
+  function layout(){
+    var W=board.clientWidth,cols=W<720?2:4,gapG=W<720?22:44,gw=(W-gapG*(cols-1))/cols;
+    var tw=Math.min((gw-12)/2,112),th=tw*4/3,gh=th*2+12+(W<720?96:78);
+    var H=gh*(4/cols)+(cols===2?20:0);board.style.height=H+'px';
+    labels.forEach(function(f,g){f.style.left=(g%cols)*(gw+gapG)+'px';f.style.top=Math.floor(g/cols)*(gh+20)+th*2+24+'px';f.style.width=gw+'px'});
+    var sc=W<720?4:7,sr=Math.ceil(14/sc);
+    items.forEach(function(t){
+      t.el.style.width=tw+'px';t.el.style.height=th+'px';var x,y,r=0;
+      if(sorted){x=(t.set%cols)*(gw+gapG)+(t.k%2)*(tw+12)+3;y=Math.floor(t.set/cols)*(gh+20)+Math.floor(t.k/2)*(th+12)+3}
+      else{var c=t.slot%sc,q=Math.floor(t.slot/sc);
+        x=8+c*(W-tw-16)/(sc-1)+(noise(t.slot)-.5)*24;y=10+q*(H-th-24)/(sr-1)+(noise(t.slot+40)-.5)*26;r=(noise(t.slot+80)-.5)*26;
+        x=Math.max(8,Math.min(W-tw-8,x));y=Math.max(8,Math.min(H-th-8,y))}
+      t.el.style.transform='translate('+x+'px,'+y+'px) rotate('+r+'deg)';
+    });
+    board.classList.toggle('sorted',sorted);
+    button.textContent=sorted?'Перемешать снова':'Разобрать по сетам';
+    state.textContent=sorted?'Три сета. Фон разный, но одежда одна, поэтому кадры вместе.':'14 файлов в одной папке. Нажмите кнопку и посмотрите, что сделает приложение.';
+  }
+  button.addEventListener('click',function(){sorted=!sorted;layout()});
+  var w=0;new ResizeObserver(function(){if(board.clientWidth!==w){w=board.clientWidth;layout()}}).observe(board);layout();
+  var copy=document.getElementById('copy');
+  copy.addEventListener('click',function(){
+    var text=document.getElementById('cmd').textContent;
+    (navigator.clipboard?navigator.clipboard.writeText(text):Promise.reject()).then(function(){copy.textContent='Скопировано'},function(){
+      var r=document.createRange();r.selectNodeContents(document.getElementById('cmd'));var s=getSelection();s.removeAllRanges();s.addRange(r);copy.textContent='Выделено, нажмите Ctrl+C'});
+    setTimeout(function(){copy.textContent='Скопировать команды'},2500)});
+})();
+</script>
+</body>
+</html>
