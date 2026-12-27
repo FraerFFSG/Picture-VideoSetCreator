@@ -19,8 +19,8 @@ internal static class Program
         {
             MessageBox.Show(
                 "Не найдены Runtime\\python\\pythonw.exe или App\\main.py.\n\n" +
-                "Распакуйте папку PictureSetFinder целиком и запустите " +
-                "PictureSetFinder.exe из её корня.",
+                "Запускайте программу из папки, где лежат App и Runtime, " +
+                "или установите её заново.",
                 "PictureSetFinder",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
@@ -39,6 +39,12 @@ internal static class Program
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+#if PORTABLE
+        // Сборка для релиза не должна подхватывать библиотеки другого Python.
+        info.EnvironmentVariables.Remove("PYTHONPATH");
+        info.EnvironmentVariables.Remove("PYTHONHOME");
+        info.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";
+#endif
 
         try
         {

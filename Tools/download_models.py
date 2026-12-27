@@ -34,7 +34,7 @@ JOBS = [
         "blip-image-captioning-base",
         [
             "*.json", "*.txt", "*.safetensors", "*.model", "tokenizer*",
-            "vocab.txt",
+            "vocab.txt", "pytorch_model.bin",
         ],
     ),
     (
@@ -104,6 +104,8 @@ def main() -> int:
                 allow_patterns=patterns,
                 revision="584abc1e1d260e23c0fc627c5217a09b2b461046" if local_name=="segformer-b2-clothes" else None,
             )
+            if not _present(local_name):
+                raise RuntimeError("скачались не все файлы модели")
         except Exception as exc:  # noqa: BLE001
             print(f"  не удалось: {exc}")
             errors.append((label, str(exc)))

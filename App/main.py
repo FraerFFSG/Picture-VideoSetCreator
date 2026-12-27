@@ -135,7 +135,7 @@ def _model_download_jobs() -> list[tuple[str, str, str, list[str]]]:
             "blip-image-captioning-base",
             [
                 "*.json", "*.txt", "*.safetensors", "*.model", "tokenizer*",
-                "vocab.txt",
+                "vocab.txt", "pytorch_model.bin",
             ],
         ),
         (
@@ -198,6 +198,8 @@ def download_models(status=None) -> None:
                 allow_patterns=patterns,
                 revision="584abc1e1d260e23c0fc627c5217a09b2b461046" if local_name=="segformer-b2-clothes" else None,
             )
+            if local_model_dir(local_name) is None:
+                raise RuntimeError("скачались не все файлы модели")
         except Exception as exc:  # noqa: BLE001 - сообщаем обо всех ошибках сразу
             log.warning("Не удалось скачать %s: %s", label, exc)
             errors.append((label, str(exc)))
