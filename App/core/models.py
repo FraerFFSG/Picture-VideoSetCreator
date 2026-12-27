@@ -77,6 +77,20 @@ class Photo:
     mtime_ns: int = 0
     manual_labels: bool = False
     recognition_vectors: Optional[np.ndarray] = None
+    content_embedding: Optional[np.ndarray] = None
+    upper_embedding: Optional[np.ndarray] = None
+    lower_embedding: Optional[np.ndarray] = None
+    person_boxes: list = field(default_factory=list)
+    patterned_regions: list = field(default_factory=list)
+    garment_signature: str = ""
+    garment_confidences: list = field(default_factory=list)
+    garment_colors: list = field(default_factory=list)
+    garment_histograms: Optional[np.ndarray] = None
+    garment_textures: Optional[np.ndarray] = None
+    clothing_upper_confidence: float = 0.
+    clothing_lower_confidence: float = 0.
+    assignment_confidence: float = 0.
+    assignment_reason: str = ""
     _identity_token: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _identity_key: str = field(default="", init=False, repr=False, compare=False)
 
@@ -118,6 +132,7 @@ class PhotoSet:
     nsfw: bool = False
     nsfw_score: float = 0.0
     name_hint: str | None = None
+    review_required: bool = False
 
     @property
     def size(self) -> int:

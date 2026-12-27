@@ -495,14 +495,9 @@ class ClipEmbedder:
                 dtype=torch.long,
                 device=self.device,
             )
-            attention_mask = torch.tensor(
-                [encoding.attention_mask for encoding in encodings],
-                dtype=torch.long,
-                device=self.device,
-            )
             with torch.inference_mode(), self._autocast():
                 output = self.model.get_text_features(
-                    input_ids=input_ids, attention_mask=attention_mask
+                    input_ids=input_ids
                 )
         else:
             inputs = self.processor(

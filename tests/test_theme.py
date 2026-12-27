@@ -171,6 +171,8 @@ def test_split_by_action() -> None:
     photos = make_photos(
         themes, styles=styles, actions=actions, videos=[True] * 6
     )
+    for photo in photos:
+        photo.action_confidence = 0.9
     embeddings = np.eye(20, dtype=np.float32)
     sets, leftovers = refine_sets(
         [list(range(6))], [0], [], photos, embeddings, 3, True
@@ -187,12 +189,50 @@ def test_small_action_group_goes_to_leftovers() -> None:
         actions=["dance"] * 4 + ["talk"] * 2,
         videos=[True] * 6,
     )
+    for photo in photos:
+        photo.action_confidence = 0.9
     embeddings = np.eye(20, dtype=np.float32)
     sets, leftovers = refine_sets(
         [list(range(6))], [0], [], photos, embeddings, 3, True
     )
     check(len(sets) == 1 and sets[0].action == "dance", "dance set expected")
     check(leftovers == [4, 5], f"talk videos should be leftovers: {leftovers}")
+
+
+def test_uncertain_video_action_does_not_split_cluster() -> None:
+    photos = make_photos(
+        ["unknown"] * 6,
+        styles=["live"] * 6,
+        actions=["dance"] * 4 + ["talk"] * 2,
+        videos=[True] * 6,
+    )
+    for photo in photos:
+        photo.action_confidence = 0.3
+    embeddings = np.eye(20, dtype=np.float32)
+    sets, leftovers = refine_sets(
+        [list(range(6))], [0], [], photos, embeddings, 3, True
+    )
+    check(len(sets) == 1 and sets[0].size == 6, "uncertain actions stay together")
+    check(sets[0].action == "dance" and not leftovers, "majority action names the set")
+
+    for index in (0, 1, 2, 4, 5):
+        photos[index].manual_labels = True
+    sets, leftovers = refine_sets(
+        [list(range(6))], [0], [], photos, embeddings, 3, True
+    )
+    check(leftovers == [4, 5], f"user labels still split: {leftovers}")
+
+
+def test_rare_video_color_stays_in_visual_set() -> None:
+    photos = make_photos(["selfie"] * 6, styles=["live"] * 6,
+                         actions=["dance"] * 6, videos=[True] * 6)
+    for photo, color in zip(photos, ["red"] * 4 + ["blue", ""]):
+        photo.clothing_color = color
+    embeddings = np.eye(20, dtype=np.float32)
+    sets, leftovers = refine_sets(
+        [list(range(6))], [0], [], photos, embeddings, 3, True
+    )
+    check(len(sets) == 1 and not leftovers, f"rare colors kept: {leftovers}")
 
 
 def test_leftover_action_sets() -> None:
@@ -379,6 +419,8 @@ def main() -> int:
     test_leftovers_do_not_mix_styles()
     test_split_by_action()
     test_small_action_group_goes_to_leftovers()
+    test_uncertain_video_action_does_not_split_cluster()
+    test_rare_video_color_stays_in_visual_set()
     test_leftover_action_sets()
     test_leftover_action_theme_hint()
     test_animation_action_sets()

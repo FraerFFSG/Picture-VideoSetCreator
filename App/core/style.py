@@ -34,7 +34,7 @@ STYLE_NAME_HINTS = {
     "cgi": "cgi",
 }
 
-STYLE_CACHE_VERSION = 5
+STYLE_CACHE_VERSION = 6
 MIN_STYLE_CONFIDENCE = 0.40
 MIN_STYLE_MARGIN = 0.08
 
@@ -86,7 +86,7 @@ class StyleText:
         if self.embeddings is not None:
             return
         dim = int(getattr(self.embedder, "dim", CLIP_DIM))
-        model_tag = str(getattr(self.embedder, "cache_tag", "clip"))
+        model_tag = str(getattr(self.embedder, "cache_tag", "clip")) + "|text-v2"
         expected = (len(STYLE_IDS), dim)
         try:
             data = np.load(_STYLE_TEXT_CACHE)

@@ -6,6 +6,40 @@ import numpy as np
 from .cluster import _normalized_rows, SESSION_SECONDS, SESSION_METERS, EARTH_RADIUS_M
 
 
+# Folder-mean removal is only stable with enough videos (see content_sets).
+VIDEO_CENTER_WEIGHT = .5
+
+
+def _center_video_pairs(result, semantic, videos):
+    """Re-rank video pairs by what differs inside the folder.
+
+    Values keep their own distribution, so the similarity slider keeps its meaning.
+    """
+    from .content_sets import centering_strength
+    indices = np.flatnonzero(videos)
+    strength = centering_strength(len(indices))
+    if strength <= 0:
+        return
+    vectors = semantic[indices] - semantic[indices].mean(axis=0)
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    if not np.isfinite(vectors).all() or float(norms.min()) < 1e-4:
+        return
+    vectors /= norms
+    rows, columns = np.triu_indices(len(indices), 1)
+    centered = 1. - (vectors @ vectors.T)[rows, columns].astype(np.float64)
+    first, second = indices[rows].astype(np.int64), indices[columns].astype(np.int64)
+    positions = first * len(videos) - first * (first + 1) // 2 + second - first - 1
+    base = result[positions]
+    if base.std() < 1e-6 or centered.std() < 1e-6:
+        return
+    weight = VIDEO_CENTER_WEIGHT * strength
+    mixed = ((1 - weight) * (base - base.mean()) / base.std()
+             + weight * (centered - centered.mean()) / centered.std())
+    matched = np.empty_like(base)
+    matched[np.argsort(mixed, kind="stable")] = np.sort(base)
+    result[positions] = matched
+
+
 def condensed_distances(embeddings, photos, weights=None, *, threshold=0.2,
                         video_threshold=None, mixed_penalty=0.0, frame_vectors=None,
                         exif_weight=0.0, should_cancel=None, block_size=256):
@@ -61,12 +95,16 @@ def condensed_distances(embeddings, photos, weights=None, *, threshold=0.2,
                 if weight <= 0:
                     continue
                 known = (values[start:stop, None] >= 0) & (values[None, :] >= 0)
+                # Whole-frame colour and pose are too noisy to compare two videos.
+                known &= ~(videos[start:stop, None] & videos[None, :])
                 same = values[start:stop, None] == values[None, :]
                 numerator += weight * np.where(known, np.where(same, 1., -1.), 0.).astype(np.float32)
                 denominator += weight * known
             dist = 1.0 - np.clip(numerator / np.maximum(denominator, 1e-6), -1., 1.)
         else:
             dist = np.clip(1.0 - emb[start:stop] @ emb.T, 0., 2.)
+        from .photo_content import content_distance
+        dist = content_distance(dist, photos, start)
         mixed = videos[start:stop, None] ^ videos[None, :]
         if video_threshold and video_threshold > 0:
             dist *= np.where(videos[start:stop, None] & videos[None, :],
@@ -97,4 +135,6 @@ def condensed_distances(embeddings, photos, weights=None, *, threshold=0.2,
             count = n - index - 1
             result[offset:offset + count] = dist[local, index + 1:]
             offset += count
+    if weights:
+        _center_video_pairs(result, semantic, videos)
     return result

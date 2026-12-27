@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from dataclasses import replace
 from collections import Counter
 from pathlib import Path
 
@@ -63,7 +64,7 @@ YOLOS_LOCAL_NAME = "yolos-tiny"
 log = logging.getLogger(__name__)
 
 PERSON_CLASS_ID = 1
-PERSON_THRESHOLD = 0.55
+PERSON_THRESHOLD = 0.30
 
 THEME_LABELS = {
     "no_people": "без людей",
@@ -100,6 +101,8 @@ POSE_LABELS = {
     "back": "со спины",
     "side": "в профиль",
     "lying": "лёжа",
+    "sitting": "сидя",
+    "standing": "стоя",
     "upside_down": "вверх ногами",
     "unknown": "",
     "none": "",
@@ -164,7 +167,7 @@ class PersonDetector:
         self.processor = YolosImageProcessorPil.from_pretrained(ref)
         self.model = YolosForObjectDetection.from_pretrained(ref).to(self.device).eval()
 
-    def count_people(self, images: list) -> list[int]:
+    def detect_people(self, images: list) -> list[list]:
         import torch
 
         self.load()
@@ -178,11 +181,32 @@ class PersonDetector:
         results = self.processor.post_process_object_detection(
             outputs, threshold=PERSON_THRESHOLD, target_sizes=sizes
         )
-        counts = []
+        boxes = []
         for result in results:
             labels = result["labels"].tolist()
-            counts.append(sum(1 for label in labels if label == PERSON_CLASS_ID))
-        return counts
+            height, width = sizes[len(boxes)]
+            selected = []
+            for label, box in zip(labels, result["boxes"].tolist()):
+                if label == PERSON_CLASS_ID:
+                    x0,y0,x1,y1 = box
+                    if (x1-x0)*(y1-y0) >= width*height*.015:
+                        selected.append([max(0.,x0/width),max(0.,y0/height),min(1.,x1/width),min(1.,y1/height)])
+            selected.sort(key=lambda b:(b[2]-b[0])*(b[3]-b[1]),reverse=True)
+            kept=[]
+            for box in selected:
+                area=(box[2]-box[0])*(box[3]-box[1])
+                if kept and area < .2*(kept[0][2]-kept[0][0])*(kept[0][3]-kept[0][1]):continue
+                duplicate=False
+                for other in kept:
+                    intersection=max(0,min(box[2],other[2])-max(box[0],other[0]))*max(0,min(box[3],other[3])-max(box[1],other[1]))
+                    if intersection/max(area,1e-8)>.65:duplicate=True;break
+                if not duplicate:kept.append(box)
+            boxes.append(kept)
+        return boxes
+
+
+    def count_people(self, images: list) -> list[int]:
+        return [len(boxes) for boxes in self.detect_people(images)]
 
 
 class ThemeText:
@@ -193,12 +217,13 @@ class ThemeText:
         self.scale = float(getattr(embedder, "similarity_scale", 100.0))
         self._selfie = None
         self._pose = None
+        self._posture = None
 
     def _ensure(self) -> None:
         if self._selfie is not None and self._pose is not None:
             return
         dim = int(getattr(self.embedder, "dim", CLIP_DIM))
-        model_tag = str(getattr(self.embedder, "cache_tag", "clip"))
+        model_tag = str(getattr(self.embedder, "cache_tag", "clip")) + "|text-v2"
         try:
             data = np.load(_TEXT_CACHE)
             self._selfie = np.asarray(data["selfie"], dtype=np.float32)
@@ -226,6 +251,13 @@ class ThemeText:
             except OSError:
                 pass
 
+        if self._posture is None:
+            self._posture = self.embedder.text_embeddings([
+                "a person standing upright on their feet",
+                "a person sitting on a chair, bed or floor",
+                "a person lying down horizontally on a bed or floor",
+            ])
+
 
 def _softmax(scores: np.ndarray, scale: float = 100.0) -> np.ndarray:
     scaled = np.asarray(scores, dtype=np.float64) * float(scale)
@@ -241,7 +273,7 @@ def _classify_theme(
     if people <= 0:
         return "no_people", False, "none"
 
-    image = photo.clip_embedding
+    image = photo.content_embedding if photo.content_embedding is not None else photo.clip_embedding
     if image is None:
         return ("solo" if people == 1 else "duo" if people == 2 else "trio" if people == 3 else "group"), False, "unknown"
 
@@ -253,6 +285,18 @@ def _classify_theme(
     pose_probs = _softmax(pose_scores, text.scale)
     best = int(np.argmax(pose_probs))
     pose = POSE_PROMPTS[best][0] if pose_probs[best] >= 0.45 else "unknown"
+    posture = getattr(text, "_posture", None)
+    if posture is not None:
+        probabilities = _softmax(posture @ image, text.scale)
+        if float(probabilities.max()) >= .55:
+            pose = ("standing", "sitting", "lying")[int(np.argmax(probabilities))]
+            if pose == "lying" and photo.person_boxes and photo.width and photo.height:
+                box = max(photo.person_boxes, key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
+                width = (box[2]-box[0])*photo.width
+                height = (box[3]-box[1])*photo.height
+                if height > 1.2*width:
+                    pose = "unknown"
+
 
     if selfie:
         theme = "selfie_group" if people >= 4 else "selfie"
@@ -335,7 +379,7 @@ class ThemeCache:
 
 
 class ThemeAnalyzer:
-    def __init__(self, embedder, detector: PersonDetector, settings=None):
+    def __init__(self, embedder, detector: PersonDetector, settings=None, dino=None):
         self.embedder = embedder
         self.detector = detector
         self.settings = settings
@@ -348,6 +392,8 @@ class ThemeAnalyzer:
         self._explicit_scorer = ExplicitNsfwScorer(embedder)
         self.clothing = ClothingColorClassifier(embedder)
         self.text_detector = TextDetector()
+        from .photo_content import PhotoContent
+        self.photo_content = PhotoContent(embedder, detector, dino)
 
     def _ensure_nsfw(self, photos: list[Photo], should_cancel=None) -> None:
         """NSFW-ансамбль: Falconsai ViT + zero-shot SigLIP по явным промптам."""
@@ -492,6 +538,8 @@ class ThemeAnalyzer:
             photo, self.settings
         )
         action_sig = action_cache_signature(catalog.signature, is_nsfw)
+        if not photo.is_video:
+            action_sig += "|photo-content-v3"
         model_tag = str(getattr(self.embedder, "cache_tag", "clip"))
         action_ready = (
             entry is not None
@@ -596,6 +644,8 @@ class ThemeAnalyzer:
             )
             entry.update(
                 clothing_upper=str(result.get("clothing_upper", "")),
+                clothing_upper_confidence=float(result.get("clothing_upper_confidence",0.)),
+                clothing_lower_confidence=float(result.get("clothing_lower_confidence",0.)),
                 clothing_lower=str(result.get("clothing_lower", "")),
                 clothing_color=str(result.get("clothing_color", "")),
                 clothing_color_label=str(
@@ -822,6 +872,16 @@ class ThemeAnalyzer:
         if not photos:
             return
 
+        if hasattr(self, "photo_content"):
+            self.photo_content.ensure(photos, should_cancel)
+            for photo in photos:
+                if not photo.is_video and photo.content_embedding is not None:
+                    entry = self.cache.get(photo) or {}
+                    if entry.get("photo_content_sig") != "v7":
+                        for key in ("people", "theme", "pose", "clothing_sig"):
+                            entry.pop(key, None)
+                        entry["photo_content_sig"] = "v7"
+                        self.cache.put(photo, entry)
         # Сначала отдельная NSFW-проверка: от неё зависит, по каким классам
         # (обычным или NSFW) классифицировать действие видео.
         self._ensure_nsfw(photos, should_cancel)
@@ -890,7 +950,10 @@ class ThemeAnalyzer:
                 except OSError:
                     continue
 
-            counts = self.detector.count_people(images) if images else []
+            if owners and all(not p.is_video and p.content_embedding is not None for p in owners):
+                counts = [len(p.person_boxes) for p in owners]
+            else:
+                counts = self.detector.count_people(images) if images else []
             grouped: dict[int, list[int]] = {}
             order: list[Photo] = []
             for photo, count in zip(owners, counts):
@@ -900,7 +963,7 @@ class ThemeAnalyzer:
                     order.append(photo)
 
             for photo in order:
-                people = max(grouped.get(id(photo), [0]))
+                people = len(photo.person_boxes) if not photo.is_video and photo.content_embedding is not None else max(grouped.get(id(photo), [0]))
                 if photo.is_video:
                     theme, selfie, pose = _classify_video(photo, people, self.text)
                 else:
@@ -1066,6 +1129,8 @@ class ThemeAnalyzer:
                 photo.view = vlm_view
             photo.view_label = facets.view_label(photo.view)
             photo.clothing_upper = str(data.get("clothing_upper") or "")
+            photo.clothing_upper_confidence=float(data.get("clothing_upper_confidence",0.))
+            photo.clothing_lower_confidence=float(data.get("clothing_lower_confidence",0.))
             photo.clothing_lower = str(data.get("clothing_lower") or "")
             photo.clothing_color = str(data.get("clothing_color") or "")
             photo.clothing_color_label = str(
@@ -1139,7 +1204,35 @@ def _photo_style(photo: Photo) -> str:
 
 
 def _photo_action(photo: Photo) -> str:
+    if not photo.is_video and photo.content_embedding is not None and not photo.manual_labels:
+        return "unknown"  # Automatic photo actions contribute to distance, not brittle hard partitions.
     return photo.action or "unknown"
+
+
+# Below this confidence an automatic video action must not split a visual group.
+HARD_VIDEO_ACTION_CONFIDENCE = 0.55
+
+
+def _cluster_actions(group: list[int], photos: list[Photo]) -> dict[int, str]:
+    """Действия для деления группы: неуверенные видео следуют за большинством."""
+    result = {index: _photo_action(photos[index]) for index in group}
+    soft = [
+        index for index in group
+        if photos[index].is_video and not photos[index].manual_labels
+        and float(photos[index].action_confidence) < HARD_VIDEO_ACTION_CONFIDENCE
+    ]
+    if not soft:
+        return result
+    known = [i for i in group if photos[i].is_video and result[i] != "unknown"]
+    firm = [i for i in known if i not in set(soft)]
+    votes: Counter = Counter()
+    for index in firm or known:
+        votes[result[index]] += 1.0 if firm else max(
+            0.01, float(photos[index].action_confidence)
+        )
+    dominant = votes.most_common(1)[0][0] if votes else "unknown"
+    result.update({index: dominant for index in soft})
+    return result
 
 
 def _hint_join(*parts: str) -> str:
@@ -1219,6 +1312,33 @@ def _theme_split_sets(
     ]
 
 
+def _video_color_groups(
+    groups: dict[str, list[int]],
+    photos: list[Photo],
+    min_size: int,
+    min_video_size: int | None,
+    visual: bool,
+) -> dict[str, list[int]]:
+    """Отделить крупные цвета, а неизвестные и редкие оставить вместе."""
+    large = {
+        code: members for code, members in groups.items()
+        if code and len(members) >= required_min_size(
+            members, photos, min_size, min_video_size
+        )
+    }
+    rest = [i for code, members in groups.items() if code not in large for i in members]
+    if not large or not rest:
+        return large or {"": rest}
+    if visual or len(rest) < required_min_size(rest, photos, min_size, min_video_size):
+        only_unknown = all(not code for code in groups if code not in large)
+        if visual or only_unknown:
+            biggest = max(large, key=lambda code: (len(large[code]), code))
+            large[biggest] = large[biggest] + rest
+            return large
+    large[""] = rest
+    return large
+
+
 def _split_sets_by_clothing_color(
     sets: list[PhotoSet],
     photos: list[Photo],
@@ -1226,16 +1346,25 @@ def _split_sets_by_clothing_color(
     min_size: int,
     min_video_size: int | None,
     enabled: bool,
+    visual_sets: int = 0,
 ) -> tuple[list[PhotoSet], list[int]]:
     """Разделить готовые сеты по цвету одежды (верх/низ).
 
     Маленькие цветовые подгруппы не смешиваются с другими цветами, а уходят
     в остатки («Вне сетов»), где их можно объединить вручную.
+
+    Для сетов с видео цвет определяется по целому кадру и ненадёжен, поэтому
+    отделяются только цвета, которых хватает на свой сет, а остальные видео
+    остаются вместе. Первые ``visual_sets`` сетов собраны по похожести: в них
+    видео редкого цвета не выбрасываются.
     """
     result: list[PhotoSet] = []
     leftovers: list[int] = []
-    for photo_set in sets:
+    for position, photo_set in enumerate(sets):
         set_color_fields_from_photos(photo_set, photos)
+        if enabled and photo_set.members and all(not photos[i].is_video and photos[i].content_embedding is not None for i in photo_set.members):
+            result.append(photo_set)
+            continue
         if not enabled:
             result.append(photo_set)
             continue
@@ -1243,6 +1372,10 @@ def _split_sets_by_clothing_color(
         for index in photo_set.members:
             code = str(getattr(photos[index], "clothing_color", "") or "")
             groups.setdefault(code, []).append(index)
+        if any(photos[index].is_video for index in photo_set.members):
+            groups = _video_color_groups(
+                groups, photos, min_size, min_video_size, position < visual_sets
+            )
         if len(groups) <= 1:
             result.append(photo_set)
             continue
@@ -1379,6 +1512,21 @@ def refine_sets(
     разным сетам. Слишком маленькие группы уходят в остатки, где могут
     объединиться с такой же группой из других мест.
     """
+    available = sorted(set(leftovers).union(*(set(group) for group in members_list)))
+    modern = [i for i in available if not photos[i].is_video and photos[i].content_embedding is not None]
+    if use_themes and modern:
+        from .content_sets import two_stage_sets
+        modern_sets, modern_left = two_stage_sets(photos, modern, min_size)
+        removed = set(modern)
+        legacy_groups = [[i for i in group if i not in removed] for group in members_list]
+        legacy_groups = [group for group in legacy_groups if group]
+        legacy_left = [i for i in leftovers if i not in removed]
+        if legacy_groups or legacy_left:
+            other, other_left = refine_sets(legacy_groups, [compute_medoid(g,embeddings) for g in legacy_groups],
+                                            legacy_left,photos,embeddings,min_size,use_themes,min_video_size,split_by_color)
+            return modern_sets + other, sorted(modern_left + other_left)
+        return modern_sets, modern_left
+
     catalog = get_action_catalog()
     result: list[PhotoSet] = []
 
@@ -1401,13 +1549,14 @@ def refine_sets(
 
     for members, medoid in zip(members_list, medoids):
         by_key: dict[tuple[str, str, bool], list[int]] = {}
+        by_kind: dict[tuple[str, bool], list[int]] = {}
         for index in members:
-            key = (
-                _photo_style(photos[index]),
-                _photo_action(photos[index]),
-                _photo_nsfw(photos[index]),
-            )
-            by_key.setdefault(key, []).append(index)
+            by_kind.setdefault(
+                (_photo_style(photos[index]), _photo_nsfw(photos[index])), []
+            ).append(index)
+        for (style, nsfw), part in by_kind.items():
+            for index, action in _cluster_actions(part, photos).items():
+                by_key.setdefault((style, action, nsfw), []).append(index)
 
         if len(by_key) == 1:
             (style, action, nsfw), group = next(iter(by_key.items()))
@@ -1445,6 +1594,8 @@ def refine_sets(
                     min_video_size,
                 )
             )
+
+    visual_sets = len(result)
 
     def take(
         group: list[int],
@@ -1615,6 +1766,53 @@ def refine_sets(
         min_size,
         min_video_size,
         split_by_color,
+        visual_sets,
     )
     remaining.extend(color_leftovers)
-    return result, remaining
+    # Reunite compatible photo fragments across former scene clusters.
+    candidates = {}
+    for index in remaining:
+        p = photos[index]
+        if p.is_video or p.content_embedding is None:
+            continue
+        key = (_photo_style(p), _photo_action(p), p.nsfw, "", "", min(p.people_count, 4))
+        candidates.setdefault(key, []).append(index)
+    from .cluster import find_sets
+    taken = set()
+    for key, indices in candidates.items():
+        if len(indices) < needed(indices):
+            continue
+        vectors = np.stack([photos[i].content_embedding for i in indices])
+        groups, centers, _ = find_sets(vectors, [photos[i] for i in indices], .23,
+                                       min_size, False, 0., similarity_weights=None)
+        for group, center in zip(groups, centers):
+            members = [indices[i] for i in group]
+            part = PhotoSet(members=members, medoid=indices[center], style=key[0],
+                            style_label=STYLE_LABELS.get(key[0], "—"), action=key[1],
+                            action_label=catalog.label(key[1]), nsfw=key[2],
+                            nsfw_score=_group_nsfw_score(members, photos),
+                            theme=photos[indices[center]].theme,
+                            theme_label=photos[indices[center]].theme_label)
+            set_color_fields_from_photos(part, photos)
+            result.append(part);taken.update(members)
+    validated = []
+    for part in result:
+        if part.members and all(not photos[i].is_video and photos[i].content_embedding is not None for i in part.members):
+            indices = part.members
+            vectors = np.stack([photos[i].content_embedding for i in indices])
+            groups, centers, rejected = find_sets(vectors, [photos[i] for i in indices], .23, min_size, False, 0.)
+            remaining.extend(indices[i] for i in rejected)
+            taken.difference_update(indices[i] for i in rejected)
+            for group, center in zip(groups, centers):
+                item = replace(part, members=[indices[i] for i in group], medoid=indices[center])
+                set_color_fields_from_photos(item, photos)
+                validated.append(item)
+        else:
+            validated.append(part)
+    result = validated
+    for part in result:
+        if part.members and all(not photos[i].is_video and photos[i].content_embedding is not None for i in part.members):
+            votes=Counter(photos[i].action for i in part.members if photos[i].action != "unknown")
+            part.action=votes.most_common(1)[0][0] if votes else "unknown"
+            part.action_label=catalog.label(part.action)
+    return result, sorted(set(remaining) - taken)

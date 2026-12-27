@@ -62,6 +62,8 @@ LOWER_TEMPLATES = (
     "a person in {color} shorts",
 )
 UNKNOWN_PROMPTS = (
+    "bare skin without any clothing or fabric",
+    "a close up of a face, hair or bare body",
     "a photo with no person or no visible clothing",
     "a black and white photograph",
     "a person whose clothing color is not visible",
@@ -69,9 +71,32 @@ UNKNOWN_PROMPTS = (
 )
 
 CLOTHING_CACHE_PATH = CACHE_DIR / "clothing_colors_v1.npz"
-CLOTHING_CACHE_VERSION = 1
+CLOTHING_CACHE_VERSION = 7
 MIN_COLOR_CONFIDENCE = 0.24
 MIN_COLOR_MARGIN = 0.035
+
+
+# Share of garment pixels one colour needs before it names the garment.
+PIXEL_COLOR_SHARE = 0.60
+# A clearly dominant colour outweighs a pattern hint.
+PATTERN_MAX_SHARE = 0.75
+
+
+def resolve_pixel_color(shares, code: str, confidence: float, patterned: bool) -> tuple[str, float]:
+    """Цвет вещи по её пикселям; SigLIP решает только узор, джинсу и спорные случаи."""
+    if not shares:
+        return ("" if code == "unknown" else code), float(confidence)
+    ranked = sorted(shares.items(), key=lambda item: -float(item[1]))
+    top, share = ranked[0][0], float(ranked[0][1])
+    if (patterned or code == "multicolor") and share < PATTERN_MAX_SHARE:
+        return "multicolor", max(0.6, float(confidence) if code == "multicolor" else 0.0)
+    if share >= PIXEL_COLOR_SHARE:
+        if code == "denim" and top in ("blue", "gray"):
+            return "denim", share
+        return top, share
+    if code in [name for name, _ in ranked[:2]]:
+        return code, min(float(confidence), 0.5)
+    return "", 0.0
 
 
 def combine_clothing_colors(upper: str, lower: str) -> tuple[str, str]:
@@ -215,10 +240,11 @@ class ClothingColorClassifier:
             else str(theme or "")
         )
         style_value = str(getattr(photo, "style", "") or "")
-        if theme_value == "no_people":
+        if theme_value == "no_people" and photo.content_embedding is None:
             return empty
         if (
             people_count is not None
+            and photo.content_embedding is None
             and int(people_count) <= 0
             and style_value not in ("anime", "cartoon", "cgi")
         ):
@@ -233,7 +259,7 @@ class ClothingColorClassifier:
             if vectors is None or vectors.size == 0:
                 return empty
             upper_code, upper_conf, _upper_probs = classify_label_vectors(
-                vectors,
+                photo.upper_embedding.reshape(1,-1) if photo.upper_embedding is not None else vectors,
                 self.upper,
                 COLOR_IDS,
                 MIN_COLOR_CONFIDENCE,
@@ -241,7 +267,7 @@ class ClothingColorClassifier:
                 scale=self.scale,
             )
             lower_code, lower_conf, _lower_probs = classify_label_vectors(
-                vectors,
+                photo.lower_embedding.reshape(1,-1) if photo.lower_embedding is not None else vectors,
                 self.lower,
                 COLOR_IDS,
                 MIN_COLOR_CONFIDENCE,
@@ -250,11 +276,31 @@ class ClothingColorClassifier:
             )
             upper = "" if upper_code == "unknown" else upper_code
             lower = "" if lower_code == "unknown" else lower_code
+            patterns = getattr(photo, "patterned_regions", [])
+            pixels = getattr(photo, "garment_colors", [])
+            if len(pixels) == 2:
+                flags = list(patterns) + [False, False]
+                upper, upper_conf = resolve_pixel_color(pixels[0], upper_code, upper_conf, flags[0])
+                lower, lower_conf = resolve_pixel_color(pixels[1], lower_code, lower_conf, flags[1])
+            elif len(patterns)>=2:
+                if patterns[0]:upper="multicolor";upper_conf=max(upper_conf,.6)
+                if patterns[1]:lower="multicolor";lower_conf=max(lower_conf,.6)
+            if len(patterns)>=3 and patterns[2]:
+                multi=COLOR_IDS.index("multicolor")
+                if _upper_probs[multi] >= .35 * max(_upper_probs):upper="multicolor"
+                if _lower_probs[multi] >= .35 * max(_lower_probs):lower="multicolor"
+            masks=getattr(photo,'garment_confidences',[])
+            if len(masks)==2:
+                upper_conf*=masks[0];lower_conf*=masks[1]
+                if masks[0]<.55:upper="";upper_conf=0.
+                if masks[1]<.55:lower="";lower_conf=0.
             code, label = combine_clothing_colors(upper, lower)
             return {
                 "clothing_upper": upper,
                 "clothing_lower": lower,
                 "clothing_color": code,
+                "clothing_upper_confidence": round(float(upper_conf),4),
+                "clothing_lower_confidence": round(float(lower_conf),4),
                 "clothing_color_label": label,
                 "clothing_confidence": round(
                     float(max(upper_conf, lower_conf)), 4

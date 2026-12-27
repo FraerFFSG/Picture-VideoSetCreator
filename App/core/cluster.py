@@ -232,10 +232,15 @@ def weighted_distance_matrix(
         # DINO-часть недоступна — переносим её вес на семантику.
         numerator = numerator + w_dino * cos_sem
 
+    # Как и в distances.py: по целому кадру цвет и поза двух видео ненадёжны.
+    is_video = np.asarray([photo.is_video for photo in photos], dtype=bool)
+    comparable = ~(is_video[:, None] & is_video[None, :])
+
     if w_color > 0.0:
         colors, known = _compat_similarity(
             [str(getattr(p, "clothing_color", "") or "") for p in photos]
         )
+        known = known & comparable
         if known.any():
             numerator = numerator + w_color * np.where(known, colors, 0.0)
             denominator = denominator + np.where(known, w_color, 0.0)
@@ -245,12 +250,15 @@ def weighted_distance_matrix(
             [str(getattr(p, "pose", "") or "") for p in photos],
             valid_values={"front", "back", "side", "lying", "upside_down"},
         )
+        known = known & comparable
         if known.any():
             numerator = numerator + w_pose * np.where(known, poses, 0.0)
             denominator = denominator + np.where(known, w_pose, 0.0)
 
     similarity = np.clip(numerator / np.maximum(denominator, 1e-6), -1.0, 1.0)
     dist = np.clip(1.0 - similarity, 0.0, 2.0).astype(np.float32)
+    from .photo_content import content_distance
+    dist = content_distance(dist, photos)
     np.fill_diagonal(dist, 0.0)
     return dist
 

@@ -13,7 +13,7 @@ log = logging.getLogger(__name__)
 
 NSFW_MODEL_ID = "Falconsai/nsfw_image_detection"
 NSFW_LOCAL_NAME = "nsfw-image-detection"
-NSFW_CACHE_VERSION = 4
+NSFW_CACHE_VERSION = 5
 NSFW_THRESHOLD = 0.50
 # Сколько кадров видео проверять NSFW-классификатором (до 12 равномерно).
 MAX_NSFW_FRAMES = 12
@@ -97,7 +97,7 @@ class ExplicitNsfwScorer:
         if self.centroids is not None:
             return
         model_tag = str(getattr(self.embedder, "cache_tag", "clip"))
-        signature = f"nsfw-zeroshot-v1|{model_tag}"
+        signature = f"nsfw-zeroshot-v2|{model_tag}"
         dim = int(getattr(self.embedder, "dim", 512))
         try:
             with np.load(ZEROSHOT_CACHE, allow_pickle=False) as data:

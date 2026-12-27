@@ -73,6 +73,11 @@ JOBS = [
             "vocab*", "merges*",
         ],
     ),
+    (
+        "Сегментация одежды", "mattmdjaga/segformer_b2_clothes", "segformer-b2-clothes",
+        ["config.json", "preprocessor_config.json", "model.safetensors", "README.md"],
+    ),
+
 ]
 
 
@@ -97,6 +102,7 @@ def main() -> int:
                 repo_id,
                 local_dir=BASE / "Models" / local_name,
                 allow_patterns=patterns,
+                revision="584abc1e1d260e23c0fc627c5217a09b2b461046" if local_name=="segformer-b2-clothes" else None,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"  не удалось: {exc}")

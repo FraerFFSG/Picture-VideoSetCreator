@@ -10,3 +10,5 @@ Tools/sample_photos/
 *.pdb
 Tools/*_report.json
 Tools/*_results.json
+
+/Reports/

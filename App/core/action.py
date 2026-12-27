@@ -246,7 +246,7 @@ ACTION_SUFFIX["unknown"] = ""
 ACTION_CACHE_VERSION = 2
 # Версия логики классификации действий. Меняйте при смене модели/гибрида,
 # чтобы старые записи кэша действий видео пересчитались автоматически.
-ACTION_PIPELINE_VERSION = 9
+ACTION_PIPELINE_VERSION = 10
 MIN_ACTION_CONFIDENCE = 0.35
 MIN_ACTION_MARGIN = 0.06
 # NSFW-действия определяются по кадрам (SigLIP + CLIP) среди NSFW-классов.
@@ -552,7 +552,7 @@ class ActionText:
         catalog = get_action_catalog()
         dim = int(getattr(self.embedder, "dim", CLIP_DIM))
         model_tag = str(getattr(self.embedder, "cache_tag", "clip"))
-        cache_sig = f"{model_tag}|{catalog.signature}"
+        cache_sig = f"{model_tag}|text-v2|{catalog.signature}"
         expected = (len(catalog.ids), dim)
         if (
             self.embeddings is not None
@@ -1108,6 +1108,8 @@ class ActionClassifier:
         if self.text.embeddings is None or not indices:
             return None
         vectors = clip_vectors_for_photo(photo)
+        if not photo.is_video and photo.content_embedding is not None:
+            vectors = np.stack([photo.content_embedding, photo.content_embedding, photo.clip_embedding])
         if vectors is None or not catalog.ids:
             return None
         idx = np.asarray(indices, dtype=int)
@@ -1146,21 +1148,10 @@ class ActionClassifier:
         ]
         if not photo.is_video:
             self._ensure_clip_text()
-            if is_nsfw and nsfw:
-                result = self._clip_subset_probs(
-                    photo, catalog, nsfw, 0.0, 0.0
-                )
-                if result is not None:
-                    full[np.asarray(nsfw, dtype=int)] = result[2]
-                return full, "photo_nsfw"
-            if ordinary:
-                result = self._clip_subset_probs(
-                    photo, catalog, ordinary, 0.0, 0.0
-                )
-                if result is not None:
-                    full[np.asarray(ordinary, dtype=int)] = result[2]
-                return full, "photo_ordinary"
-            return full, "clip_all"
+            result = self._clip_subset_probs(photo, catalog, list(range(len(ids))) if is_nsfw else ordinary, 0.0, 0.0)
+            if result is not None:
+                full[np.asarray(list(range(len(ids))) if is_nsfw else ordinary, dtype=int)] = result[2]
+            return full, "photo_nsfw" if is_nsfw else "photo_ordinary"
         self.ensure()
         if is_nsfw and nsfw:
             probs = self._nsfw_probs(photo, catalog, nsfw)

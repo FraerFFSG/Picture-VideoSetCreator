@@ -1020,7 +1020,8 @@ class MainWindow(QMainWindow):
         form.addRow("Мин. фото в сете", self.min_spin)
         form.addRow("Мин. видео в сете", self.min_video_spin)
         form.addRow("Похожесть", self.threshold_row)
-        form.addRow("Веса похожести", weights_row)
+        form.addRow("Веса сцены / видео", weights_row)
+        weights_row.setToolTip("Для фото приоритет имеют люди, одежда, позы и действия. Эти веса используются для видео и файлов без признаков содержимого.")
         form.addRow("Длина имени", self.name_spin)
         form.addRow("Дата и место", exif_row)
         form.addRow("Имена файлов", self.use_names_check)
@@ -3594,7 +3595,11 @@ class MainWindow(QMainWindow):
             self.table.setItem(row, 0, check_item)
 
             name_item = QTableWidgetItem(photo_set.name)
+            if photo_set.review_required:
+                name_item.setForeground(QBrush(QColor("#d9b36c")))
             name_tip = "Двойной клик — переименовать папку"
+            if photo_set.review_required:
+                name_tip += "\nМалый сет: проверьте состав перед раскладкой"
             if photo_set.clothing_color_label not in ("", "—"):
                 name_tip += f"\nЦвет одежды: {photo_set.clothing_color_label}"
             try:

@@ -91,6 +91,7 @@ def _models_present() -> bool:
         and local_model_dir("yolos-tiny")
         and local_model_dir("blip-image-captioning-base")
         and local_model_dir("xclip-base-patch32")
+        and local_model_dir("segformer-b2-clothes")
     )
 
 
@@ -167,6 +168,11 @@ def _model_download_jobs() -> list[tuple[str, str, str, list[str]]]:
                 "vocab*", "merges*",
             ],
         ),
+        (
+            "Сегментация одежды", "mattmdjaga/segformer_b2_clothes", "segformer-b2-clothes",
+            ["config.json", "preprocessor_config.json", "model.safetensors", "README.md"],
+        ),
+
     ]
 
 
@@ -190,6 +196,7 @@ def download_models(status=None) -> None:
                 repo_id,
                 local_dir=BASE_DIR / "Models" / local_name,
                 allow_patterns=patterns,
+                revision="584abc1e1d260e23c0fc627c5217a09b2b461046" if local_name=="segformer-b2-clothes" else None,
             )
         except Exception as exc:  # noqa: BLE001 - сообщаем обо всех ошибках сразу
             log.warning("Не удалось скачать %s: %s", label, exc)

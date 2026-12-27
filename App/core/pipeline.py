@@ -528,7 +528,7 @@ class ModelHub:
         self.embedder.describe()
         if self.theme_analyzer is None:
             self.theme_analyzer = ThemeAnalyzer(
-                self.embedder, self.detector, settings=self.settings
+                self.embedder, self.detector, settings=self.settings, dino=self.dino
             )
 
         def theme_progress(current: int, total: int) -> None:
@@ -557,7 +557,7 @@ class ModelHub:
             clear_text_flags(photos)
             return
         if self.theme_analyzer is None:
-            self.theme_analyzer = ThemeAnalyzer(self.embedder, self.detector, settings=self.settings)
+            self.theme_analyzer = ThemeAnalyzer(self.embedder, self.detector, settings=self.settings, dino=self.dino)
         self.theme_analyzer._ensure_text(photos, report.should_cancel)
         for photo in photos:
             entry = self.theme_analyzer.cache.get(photo) or {}
